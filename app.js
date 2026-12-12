@@ -396,7 +396,7 @@
         <p><b>Einmal einrichten</b></p>
         <ol>
           <li>In der App <b>Dateien</b> unter iCloud Drive einen Ordner <b>EasyDepot</b> anlegen.</li>
-          <li>EasyDepot im Browser öffnen (Safari, Chrome …): <b>Teilen → Zum Home-Bildschirm</b>. Dann immer über dieses Symbol öffnen – die Daten bleiben dort gespeichert.</li>
+          <li><b>Nur falls EasyDepot noch nicht als Symbol auf dem Home-Bildschirm liegt:</b> die Seite im Browser öffnen → Teilen-Symbol tippen (Quadrat mit Pfeil nach oben; bei neueren iPhones erst unten rechts auf <b>•••</b>) → <b>Zum Home-Bildschirm</b>. Danach EasyDepot immer über dieses Symbol öffnen, dort bleiben die Daten gespeichert.</li>
         </ol>
         <p><b>Aktualisierung der Daten</b></p>
         <ol>
