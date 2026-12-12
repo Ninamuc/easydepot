@@ -398,20 +398,13 @@
           <li>In der App <b>Dateien</b> unter iCloud Drive einen Ordner <b>EasyDepot</b> anlegen.</li>
           <li>EasyDepot in Safari öffnen: <b>Teilen → Zum Home-Bildschirm</b>. Dann immer über dieses Symbol öffnen.</li>
         </ol>
-        <p><b>Jede Woche, ca. 2 Minuten</b></p>
+        <p><b>Wenn du aktuelle Zahlen sehen willst</b></p>
         <ol>
-          <li><b>HypoApp und ING-App:</b> im Postfach die neuen Abrechnungen bzw. die Depotübersicht öffnen → <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
+          <li><b>HypoApp und ING-App:</b> die Depotübersicht und neue Abrechnungen öffnen → <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
           <li><b>myWealth:</b> in Safari die Seite <b>Anlageziel</b> öffnen, ganz nach unten scrollen → <b>Teilen → Drucken</b> → oben <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
           <li>Hier auf <b>PDFs einlesen</b> tippen, den Ordner EasyDepot öffnen, <b>Auswählen → alle markieren → Öffnen</b>.</li>
         </ol>
         <p class="muted small">Die App merkt sich, welche PDFs sie schon kennt. Einfach jedes Mal alle auswählen – nur neue werden gelesen. Der Ordner darf voll bleiben.</p>
-        <p><b>Noch schneller (optional): Kurzbefehl</b></p>
-        <ol class="small">
-          <li>App <b>Kurzbefehle</b> → <b>+</b> → Name „Zu EasyDepot“.</li>
-          <li>Unten auf <b>ⓘ</b> → <b>Im Share-Sheet anzeigen</b> einschalten, Typ nur <b>PDFs</b>.</li>
-          <li>Aktion <b>Datei sichern</b> hinzufügen → Ziel <b>iCloud Drive / EasyDepot</b>, „Fragen, wo gesichert werden soll“ ausschalten.</li>
-        </ol>
-        <p class="muted small">Danach reicht im PDF: <b>Teilen → Zu EasyDepot</b>.</p>
       </div>
       <div class="actions"><button data-act="close">Verstanden</button></div>`);
   }
@@ -675,7 +668,7 @@
       <button class="${state.chartMode === 'perf' ? 'on' : ''}" data-act="mode" data-v="perf">Wertentwicklung %</button></div>`;
   }
   function chartNote(series, approx) {
-    if (series.length < 2) return '<div class="chart-note">Ab dem zweiten Stand entsteht hier eine Kurve. Am besten einmal pro Woche neue PDFs einlesen.</div>';
+    if (series.length < 2) return '<div class="chart-note">Ab dem zweiten Stand entsteht hier eine Kurve. Dafür später einfach neue PDFs einlesen.</div>';
     const what = state.chartMode === 'value'
       ? 'Vermögen in Euro, inklusive Ein- und Auszahlungen.'
       : 'Nur die Wertentwicklung: Käufe und Umschichtungen zählen hier nicht als Gewinn.';
@@ -706,7 +699,7 @@
   function dueNote(m, only) {
     const due = (only ? [only] : m.depots).filter((d) => !d.latest.demo && daysAgo(d.latest.date) > DUE_DAYS);
     if (!due.length) return '';
-    return `<div class="note due"><span>Zeit für neue PDFs: ${due.map((d) => `${esc(slotLabel(m, d))} (Stand vor ${daysAgo(d.latest.date)} Tagen)`).join(', ')}</span>
+    return `<div class="note due"><span>Zahlen nicht mehr ganz aktuell: ${due.map((d) => `${esc(slotLabel(m, d))} (Stand vor ${daysAgo(d.latest.date)} Tagen)`).join(', ')}</span>
       <button class="ghost" data-act="pick">PDFs einlesen</button></div>`;
   }
 
