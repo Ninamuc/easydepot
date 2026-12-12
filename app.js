@@ -396,12 +396,12 @@
         <p><b>Einmal einrichten</b></p>
         <ol>
           <li>In der App <b>Dateien</b> unter iCloud Drive einen Ordner <b>EasyDepot</b> anlegen.</li>
-          <li>EasyDepot in Safari öffnen: <b>Teilen → Zum Home-Bildschirm</b>. Dann immer über dieses Symbol öffnen.</li>
+          <li>EasyDepot im Browser öffnen (Safari, Chrome …): <b>Teilen → Zum Home-Bildschirm</b>. Dann immer über dieses Symbol öffnen – die Daten bleiben dort gespeichert.</li>
         </ol>
         <p><b>Aktualisierung der Daten</b></p>
         <ol>
           <li><b>HypoApp und ING-App:</b> die Depotübersicht und neue Abrechnungen öffnen → <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
-          <li><b>myWealth:</b> in Safari die Seite <b>Anlageziel</b> öffnen, ganz nach unten scrollen → <b>Teilen → Drucken</b> → oben <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
+          <li><b>myWealth:</b> im Browser die Seite <b>Anlageziel</b> öffnen, ganz nach unten scrollen → <b>Teilen → Drucken</b> → oben <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
           <li>Hier auf <b>PDFs einlesen</b> tippen, den Ordner EasyDepot öffnen, <b>Auswählen → alle markieren → Öffnen</b>.</li>
         </ol>
         <p class="muted small">Die App merkt sich, welche PDFs sie schon kennt. Einfach jedes Mal alle auswählen – nur neue werden gelesen. Der Ordner darf voll bleiben.</p>
