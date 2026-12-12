@@ -398,7 +398,7 @@
           <li>In der App <b>Dateien</b> unter iCloud Drive einen Ordner <b>EasyDepot</b> anlegen.</li>
           <li>EasyDepot in Safari öffnen: <b>Teilen → Zum Home-Bildschirm</b>. Dann immer über dieses Symbol öffnen.</li>
         </ol>
-        <p><b>Wenn du aktuelle Zahlen sehen willst</b></p>
+        <p><b>Aktualisierung der Daten</b></p>
         <ol>
           <li><b>HypoApp und ING-App:</b> die Depotübersicht und neue Abrechnungen öffnen → <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
           <li><b>myWealth:</b> in Safari die Seite <b>Anlageziel</b> öffnen, ganz nach unten scrollen → <b>Teilen → Drucken</b> → oben <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
