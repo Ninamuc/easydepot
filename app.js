@@ -7,11 +7,12 @@
 
   // ---------- Speicher (bleibt auf diesem Gerät) ----------
   let storageOk = true;
+  const emptyData = () => ({ snapshots: [], depotMeta: {}, trades: [], files: {} });
   function load() {
     try {
       const raw = localStorage.getItem(KEY);
-      return raw ? JSON.parse(raw) : { snapshots: [], depotMeta: {} };
-    } catch (e) { storageOk = false; return { snapshots: [], depotMeta: {} }; }
+      return raw ? { ...emptyData(), ...JSON.parse(raw) } : emptyData();
+    } catch (e) { storageOk = false; return emptyData(); }
   }
   function save() {
     try { localStorage.setItem(KEY, JSON.stringify(state.data)); storageOk = true; }
@@ -38,30 +39,57 @@
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
   // ---------- PDF lesen ----------
-  async function pdfLines(file) {
+  async function pdfLines(buf) {
     if (!window.pdfjsLib) throw new Error('Der PDF-Leser konnte nicht geladen werden. Besteht eine Internetverbindung?');
     pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-    const buf = new Uint8Array(await file.arrayBuffer());
-    const doc = await pdfjsLib.getDocument({ data: buf, verbosity: 0 }).promise;
+    const doc = await pdfjsLib.getDocument({ data: buf.slice(), verbosity: 0 }).promise;
     return P.readDocument(doc, pdfjsLib.OPS);
   }
 
+  // Fingerabdruck einer Datei: so erkennt die App PDFs wieder, die sie schon gelesen hat
+  async function fileHash(buf) {
+    try {
+      const h = await crypto.subtle.digest('SHA-256', buf);
+      return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    } catch (e) { return null; }
+  }
+  // Schon gelesen? Unbekannte PDFs werden erneut versucht, sobald die App neue PDF-Arten kann.
+  function alreadyRead(hash) {
+    const k = hash && state.data.files[hash];
+    return !!k && (k.kind !== 'unknown' || k.v === P.VERSION);
+  }
+  function rememberFile(hash, fileName, kind) {
+    if (hash) state.data.files[hash] = { name: fileName, kind, v: P.VERSION, at: new Date().toISOString().slice(0, 10) };
+  }
+
+  // Mehrere PDFs auf einmal: bekannte werden übersprungen, Abrechnungen gesammelt bestätigt
   async function handleFiles(files) {
     const list = [...files].filter((f) => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
     if (!list.length) return;
-    showSheet(`<h2>PDF wird gelesen …</h2><p class="muted">${esc(list.map((f) => f.name).join(', '))}</p>`);
-    const results = [];
+    showSheet(`<h2>${list.length === 1 ? 'PDF wird' : list.length + ' PDFs werden'} gelesen …</h2><p class="muted small">${esc(list.map((f) => f.name).join(', '))}</p>`);
+    const results = [], trades = [];
+    let known = 0;
     for (const f of list) {
+      let hash = null;
       try {
-        const input = await pdfLines(f);
+        const buf = new Uint8Array(await f.arrayBuffer());
+        hash = await fileHash(buf);
+        if (alreadyRead(hash)) { known++; continue; }
+        const input = await pdfLines(buf);
         const r = input.lines.length > 20 ? P.parse(input) : { kind: 'error', error: 'Im PDF ist kein lesbarer Text, nur Bilder. Bitte beim Drucken „Als PDF sichern“ verwenden, nicht PDF24 oder Microsoft Print to PDF.' };
-        r.fileName = f.name;
-        results.push(r);
+        r.fileName = f.name; r.hash = hash;
+        (r.kind === 'trade' ? trades : results).push(r);
       } catch (e) {
-        results.push({ kind: 'error', fileName: f.name, error: e.message || String(e) });
+        results.push({ kind: 'error', fileName: f.name, hash, error: e.message || String(e) });
       }
     }
-    state.pending = results;
+    state.pending = (trades.length ? [{ kind: 'trades', items: trades.sort((a, b) => (a.date < b.date ? 1 : -1)) }] : []).concat(results);
+    state.knownCount = known;
+    if (!state.pending.length) {
+      showSheet(`<h2>Nichts Neues</h2><p>${known === 1 ? 'Dieses PDF ist' : `Alle ${known} PDFs sind`} schon eingelesen.</p>
+        <div class="actions"><button data-act="close">OK</button></div>`);
+      return;
+    }
     renderPending();
   }
 
@@ -69,10 +97,29 @@
     const r = state.pending[0];
     if (!r) { closeSheet(); render(); return; }
     const more = state.pending.length > 1 ? `<span class="muted small">noch ${state.pending.length - 1} weitere</span>` : '';
+    const knownNote = state.knownCount ? `<p class="muted small">${state.knownCount} ${state.knownCount === 1 ? 'PDF war' : 'PDFs waren'} schon eingelesen und ${state.knownCount === 1 ? 'wurde' : 'wurden'} übersprungen.</p>` : '';
+    state.knownCount = 0;
+    if (r.kind === 'trades') {
+      const have = new Set(state.data.trades.map((t) => t.id));
+      const rows = r.items.map((t) => {
+        const ok = t.checks.every((c) => c.ok);
+        return `<div class="tx">
+          <div class="d">${fmtDate(t.date)}</div>
+          <div><span class="pill ${t.qty > 0 ? 'new' : 'neutral'}">${esc(t.type)}</span> ${esc(t.name)}</div>
+          <div class="a">${fmtEur(Math.abs(t.value || 0), 2)}</div>
+          <div class="x">${tradeQty(t)} zu ${tradePrice(t)} · ${esc(t.bank)}${have.has(t.id) ? ' · <b>schon vorhanden, wird ersetzt</b>' : ''}${ok ? '' : ' · <span class="down">✗ Zahlen passen nicht zusammen</span>'}</div>
+        </div>`;
+      }).join('');
+      showSheet(`<h2>${r.items.length === 1 ? '1 Abrechnung' : r.items.length + ' Abrechnungen'} erkannt</h2>
+        ${knownNote}
+        <p class="muted small">Einzelne Käufe und Verkäufe. Sie erscheinen beim Depot unter „Seit dem letzten Stand“ und „Letzte Bewegungen“.</p>
+        <div class="section">${rows}</div>
+        <div class="actions">${more}<button class="ghost" data-act="skip">Verwerfen</button><button data-act="accepttrades">Übernehmen</button></div>`);
+      return;
+    }
     if (r.kind !== 'snapshot') {
-      const msg = r.kind === 'error' ? r.error : 'Diese Art von PDF kenne ich noch nicht. Bisher kann EasyDepot die myWealth-Übersicht lesen (Seite „Anlageziel“, gedruckt mit „Als PDF sichern“).';
-      const textless = r.kind === 'unknown' ? '' : '';
-      showSheet(`<h2>Nicht erkannt</h2><p class="muted small">${esc(r.fileName)}</p><p>${esc(msg)}</p>${textless}
+      const msg = r.kind === 'error' ? r.error : 'Diese Art von PDF kenne ich noch nicht. Bisher liest EasyDepot die myWealth-Übersicht (Seite „Anlageziel“, gedruckt mit „Als PDF sichern“) und Kauf-/Verkaufsabrechnungen der HypoVereinsbank.';
+      showSheet(`<h2>Nicht erkannt</h2><p class="muted small">${esc(r.fileName)}</p>${knownNote}<p>${esc(msg)}</p>
         <div class="actions">${more}<button data-act="skip">OK</button></div>`);
       return;
     }
@@ -84,6 +131,7 @@
     showSheet(`
       <h2>${esc(r.bank)} erkannt</h2>
       <p class="muted small">${esc(r.fileName)}</p>
+      ${knownNote}
       <table>
         <tr><td>Stand</td><td>${fmtDate(r.date)}</td></tr>
         <tr><td>Depot</td><td>${esc(r.depotNr || '–')}${r.custodian ? `<div class="meta">${esc(r.custodian)}</div>` : ''}</td></tr>
@@ -107,47 +155,97 @@
     const { checks, warnings, kind, ...snap } = r;
     snap.id = snap.depotId + '@' + snap.date;
     snap.importedAt = new Date().toISOString();
+    rememberFile(r.hash, r.fileName, 'snapshot');
     // echte Daten ersetzen die Beispieldaten
     state.data.snapshots = state.data.snapshots.filter((s) => s.id !== snap.id && !s.demo).concat([snap]);
+    state.data.trades = state.data.trades.filter((t) => !t.demo);
     save();
     renderPending();
   }
+  function acceptTrades() {
+    const r = state.pending.shift();
+    const ids = new Set(r.items.map((t) => t.id));
+    const add = r.items.map(({ checks, warnings, kind, ...t }) => { rememberFile(t.hash, t.fileName, 'trade'); return t; });
+    state.data.trades = state.data.trades.filter((t) => !ids.has(t.id) && !t.demo).concat(add);
+    state.data.snapshots = state.data.snapshots.filter((s) => !s.demo);
+    save();
+    renderPending();
+  }
+  // Verworfen oder nicht erkannt: merken, damit "alle auswählen" nicht jedes Mal nachfragt
+  function skipPending() {
+    const r = state.pending.shift();
+    if (r) {
+      if (r.kind === 'trades') r.items.forEach((t) => rememberFile(t.hash, t.fileName, 'discarded'));
+      else rememberFile(r.hash, r.fileName, r.kind === 'snapshot' ? 'discarded' : 'unknown');
+      save();
+    }
+    renderPending();
+  }
+  const tradeQty = (t) => (t.nominal ? `${fmtNum(Math.abs(t.qty), 0)} € nominal` : `${fmtNum(Math.abs(t.qty), Math.abs(t.qty) % 1 ? 3 : 0)} Stück`);
+  const fmtPrice = (x) => (x == null ? '–' : x.toLocaleString('de-DE', { minimumFractionDigits: 2, maximumFractionDigits: 3 }));
+  const tradePrice = (t) => (t.pricePct ? `${fmtNum(t.price)} %` : `${fmtPrice(t.price)} ${t.priceCcy === 'EUR' || !t.priceCcy ? '€' : esc(t.priceCcy)}`);
 
   // ---------- Beispieldaten (erfunden) ----------
+  // Zwei Stände im Abstand von 35 Tagen: dazwischen 2 Verkäufe, 1 neue Position, 1 Aufstockung
+  // und eine Einzahlung von 100.000 €, die das Vermögen erhöht, aber nicht die Rendite.
   function makeDemo() {
     let seed = 7;
     const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
     const today = new Date();
     const iso = (d) => d.toISOString().slice(0, 10);
     const day = (n) => { const d = new Date(today); d.setDate(d.getDate() - n); return iso(d); };
-    const P = [
-      ['Aktien Welt ETF', 'Aktienfonds', 4200, 98.4], ['Aktien Europa ETF', 'Aktienfonds', 3100, 41.2],
-      ['Schwellenländer Fonds', 'Aktienfonds', 900, 152.7], ['Staatsanleihen Euro 2028', 'Rentenfonds', 2500, 101.3],
-      ['Geldmarkt Euro Fonds', 'Geldmarktfonds', 1800, 88.1], ['Mischfonds Ausgewogen', 'Mischfonds', 650, 176.0],
-      ['Gold-Zertifikat', 'Sonstige Zertifikate', 400, 104.5],
+    const r2 = (x) => Math.round(x * 100) / 100;
+    const pos = (i, name, category, qty, price) => ({ isin: 'XX00DEMO000' + i, name, category, qty, price, priceCcy: 'EUR', value: r2(qty * price) });
+    // Kursniveau: m[n] = Faktor n Tage vor heute (heute = 1)
+    const m = [1];
+    for (let n = 1; n <= 120; n++) m[n] = m[n - 1] / (1 + (rnd() - 0.47) * 0.008);
+    const latestPos = [
+      pos(0, 'Aktien Welt ETF', 'Aktienfonds', 4200, 98.4), pos(1, 'Aktien Europa ETF', 'Aktienfonds', 3100, 41.2),
+      pos(3, 'Staatsanleihen Euro 2028', 'Rentenfonds', 2500, 101.3), pos(5, 'Mischfonds Ausgewogen', 'Mischfonds', 650, 176.0),
+      pos(6, 'Gold-Zertifikat', 'Sonstige Zertifikate', 400, 104.5), pos(7, 'Aktien USA ETF', 'Aktienfonds', 600, 160.0),
     ];
-    const positions = P.map(([name, category, qty, price], i) => ({ isin: 'XX00DEMO000' + i, name, category, qty, price, priceCcy: 'EUR', value: Math.round(qty * price * 100) / 100 }));
-    const sec = positions.reduce((s, p) => s + p.value, 0);
-    positions.forEach((p) => (p.weight = Math.round((p.value / (sec + 25000)) * 10000) / 100));
-    const total = sec + 25000;
-    const points = [];
-    let v = total * 0.985;
-    for (let n = 120; n >= 1; n--) {
-      v *= 1 + (rnd() - 0.48) * 0.008;
-      points.push({ date: day(n), securities: Math.round(v - 25000), cash: 25000, total: Math.round(v) });
-    }
-    points.push({ date: day(0), securities: Math.round(sec), cash: 25000, total: Math.round(total) });
-    return {
-      demo: true, source: 'mywealth', bank: 'Beispiel', custodian: 'Beispielbank', depotId: 'demo', depotNr: '0000000000',
-      id: 'demo@' + day(0), date: day(0), positions, cash: [{ name: 'Euro', ccy: 'EUR', value: 25000, weight: 1 }],
-      securitiesTotal: sec, cashTotal: 25000, total,
-      transactions: [
-        { date: day(6), type: 'Kauf', isin: positions[1].isin, name: positions[1].name, qty: 500, price: 42.0, priceCcy: 'EUR', amount: 21000 },
-        { date: day(20), type: 'Verkauf', isin: positions[4].isin, name: positions[4].name, qty: -300, price: 87.9, priceCcy: 'EUR', amount: -26370 },
-      ],
-      history: { points, approx: true },
-      plan: { startDate: day(120), startAmount: Math.round(total * 0.98 / 1000) * 1000, targetReturn: 0.045, horizonYears: 9, product: 'Beispiel-Vermögensverwaltung' },
+    const trades = [
+      { n: 25, type: 'Verkauf', p: pos(2, 'Schwellenländer Fonds', 'Aktienfonds', 900, 152.7 * m[25]) },
+      { n: 20, type: 'Verkauf', p: pos(4, 'Geldmarkt Euro Fonds', 'Geldmarktfonds', 1800, 88.1 * m[20]) },
+      { n: 10, type: 'Kauf', p: pos(7, 'Aktien USA ETF', 'Aktienfonds', 600, 160.0 * m[10]) },
+      { n: 6, type: 'Kauf', p: pos(1, 'Aktien Europa ETF', 'Aktienfonds', 500, 41.2 * m[6]) },
+    ];
+    const DEPOSIT_DAY = 15, DEPOSIT = 100000;
+    // Konto: Verkäufe bringen Geld, Käufe kosten Geld, die Einzahlung kommt von außen
+    const cashAt = (n) => 25000 + (n < DEPOSIT_DAY ? DEPOSIT : 0)
+      + trades.reduce((s, t) => (n < t.n ? s + (t.type === 'Verkauf' ? t.p.value : -t.p.value) : s), 0);
+    // Wertpapiere: heutiger Bestand mit Kursniveau, vor einem Kauf ohne die gekaufte Menge, vor einem Verkauf mit der verkauften
+    const secAt = (n) => {
+      let s = latestPos.reduce((a, p) => a + p.value, 0) * m[n];
+      for (const t of trades) if (n >= t.n) s += (t.type === 'Verkauf' ? 1 : -1) * t.p.value / m[t.n] * m[n];
+      return s;
     };
+    const points = [];
+    for (let n = 120; n >= 0; n--) points.push({ date: day(n), securities: Math.round(secAt(n)), cash: Math.round(cashAt(n)), total: Math.round(secAt(n) + cashAt(n)) });
+    const snap = (n, positions, transactions, history) => {
+      const sec = positions.reduce((s, p) => s + p.value, 0), cash = r2(cashAt(n));
+      positions.forEach((p) => (p.weight = r2((p.value / (sec + cash)) * 100)));
+      return {
+        demo: true, source: 'mywealth', bank: 'Beispiel', custodian: 'Beispielbank', depotId: 'demo', depotNr: '0000000000',
+        id: 'demo@' + day(n), date: day(n), positions, cash: [{ name: 'Euro', ccy: 'EUR', value: cash, weight: 1 }],
+        securitiesTotal: sec, cashTotal: cash, total: sec + cash, transactions, history,
+        plan: { startDate: day(120), startAmount: 1000000, targetReturn: 0.045, horizonYears: 9, product: 'Beispiel-Vermögensverwaltung' },
+      };
+    };
+    const P35 = 35;
+    const prevPos = [
+      pos(0, 'Aktien Welt ETF', 'Aktienfonds', 4200, 98.4 * m[P35]), pos(1, 'Aktien Europa ETF', 'Aktienfonds', 2600, 41.2 * m[P35]),
+      pos(2, 'Schwellenländer Fonds', 'Aktienfonds', 900, 152.7 * m[P35]), pos(3, 'Staatsanleihen Euro 2028', 'Rentenfonds', 2500, 101.3 * m[P35]),
+      pos(4, 'Geldmarkt Euro Fonds', 'Geldmarktfonds', 1800, 88.1 * m[P35]), pos(5, 'Mischfonds Ausgewogen', 'Mischfonds', 650, 176.0 * m[P35]),
+      pos(6, 'Gold-Zertifikat', 'Sonstige Zertifikate', 400, 104.5 * m[P35]),
+    ];
+    const tx = trades.map((t) => ({ date: day(t.n), type: t.type, isin: t.p.isin, name: t.p.name, qty: t.type === 'Verkauf' ? -t.p.qty : t.p.qty, price: r2(t.p.price), priceCcy: 'EUR', amount: t.p.value }));
+    const prev = snap(P35, prevPos, [], null);
+    // Diagrammpunkt am Tag des ersten Stands an den exakten Stand angleichen
+    const at35 = points.find((p) => p.date === prev.date);
+    if (at35) { at35.securities = Math.round(prev.securitiesTotal); at35.total = Math.round(prev.total); }
+    const latest = snap(0, latestPos, tx, { points, approx: true });
+    return [prev, latest];
   }
 
   // ---------- Sheet ----------
@@ -243,18 +341,92 @@
   function changeChip(label, ch, emptyText) {
     if (!ch) return `<div class="chip"><div class="k">${label}</div><div class="v muted">–</div><div class="e">${emptyText}</div></div>`;
     return `<div class="chip"><div class="k">${label} (${fmtDate(ch.since)})</div><div class="v ${cls(ch.pct)}">${fmtPct(ch.pct)}</div>
-      <div class="e">Vermögen ${fmtSignedEur(ch.eur)}</div></div>`;
+      <div class="e">Vermögen ${fmtSignedEur(ch.eur)}${flowText(ch.flow) ? `<br>davon ${flowText(ch.flow)}` : ''}</div></div>`;
+  }
+  // Ein-/Auszahlungen nur nennen, wenn sie ins Gewicht fallen (kleine Reste sind Rundung, Zinsen, Ausschüttungen)
+  function flowText(flow) {
+    if (!flow || Math.abs(flow) < 2000) return '';
+    return flow > 0 ? `eingezahlt ${fmtSignedEur(flow)}` : `ausgezahlt ${fmtSignedEur(flow)}`;
   }
   const pill = (x) => `<span class="pill ${cls(x)}">${fmtPct(x)}</span>`;
+  const daysAgo = (iso) => Math.round((Date.now() - new Date(iso + 'T12:00').getTime()) / 864e5);
+
+  // Kurz: was hat sich seit dem letzten PDF geändert?
+  function changeSummary(c) {
+    if (!c) return '';
+    const parts = [];
+    if (c.sold.length) parts.push(`${c.sold.length} verkauft`);
+    if (c.added.length) parts.push(`${c.added.length} neu`);
+    if (c.more.length) parts.push(`${c.more.length} aufgestockt`);
+    if (c.less.length) parts.push(`${c.less.length} reduziert`);
+    if (flowText(c.flow)) parts.push(flowText(c.flow));
+    return parts.join(' · ');
+  }
+  function changesBlock(d) {
+    const c = d.changes;
+    if (!c) return '';
+    const posVal = (p) => fmtEur(p.value);
+    const group = (title, list, pillCls, detail) => !list.length ? '' : `
+      <div class="chg-group"><div class="chg-h"><span class="pill ${pillCls}">${title}</span></div>
+        ${list.map((p) => `<div class="chg-row"><div class="nm">${esc(p.name)}</div><div class="meta">${detail(p)}</div></div>`).join('')}</div>`;
+    const nothing = !c.sold.length && !c.added.length && !c.more.length && !c.less.length;
+    return `<section class="card section changes">
+      <h2>Seit dem letzten Stand <span class="muted small">${fmtDate(c.since)} → ${fmtDate(c.until)}</span></h2>
+      ${flowText(c.flow) ? `<div class="flow"><b>${flowText(c.flow).replace(/^./, (x) => x.toUpperCase())}</b> – steckt im Vermögen, zählt aber nicht als Gewinn.</div>` : ''}
+      ${nothing ? '<p class="muted">Keine Käufe oder Verkäufe.</p>' : ''}
+      ${group('Verkauft', c.sold, 'down', (p) => p.trade ? `${tradeQty(p.trade)} zu ${tradePrice(p.trade)} am ${fmtDateShort(p.trade.date)}` : `zuletzt ${posVal(p)} wert`)}
+      ${group('Neu gekauft', c.added, 'new', (p) => `${fmtNum(p.qty, p.qty % 1 ? 2 : 0)} Stück · heute ${posVal(p)}${p.trade ? ` · gekauft ${fmtDateShort(p.trade.date)}` : ''}`)}
+      ${group('Aufgestockt', c.more, 'up', (p) => `+${fmtNum(p.dq, p.dq % 1 ? 2 : 0)} Stück · jetzt ${posVal(p)}`)}
+      ${group('Reduziert', c.less, 'neutral', (p) => `−${fmtNum(-p.dq, p.dq % 1 ? 2 : 0)} Stück · jetzt ${posVal(p)}`)}
+    </section>`;
+  }
+  // Liste einzelner Abrechnungen (z. B. HVB)
+  function tradeList(list) {
+    return list.map((t) => `<div class="tx">
+      <div class="d">${fmtDate(t.date)}</div>
+      <div><span class="pill ${t.qty > 0 ? 'new' : 'neutral'}">${esc(t.type)}</span> ${esc(t.name)}</div>
+      <div class="a">${t.value != null ? fmtEur(Math.abs(t.value)) : t.amount != null ? fmtEur(Math.abs(t.amount)) : ''}</div>
+      <div class="x">${tradeQty(t)} zu ${tradePrice(t)}</div></div>`).join('');
+  }
+
+  // Anleitung: wie die PDFs vom Handy in die App kommen
+  function showHowto() {
+    showSheet(`<h2>So kommen die PDFs in die App</h2>
+      <div class="howto-steps">
+        <p><b>Einmal einrichten</b></p>
+        <ol>
+          <li>In der App <b>Dateien</b> unter iCloud Drive einen Ordner <b>EasyDepot</b> anlegen.</li>
+          <li>EasyDepot in Safari öffnen: <b>Teilen → Zum Home-Bildschirm</b>. Dann immer über dieses Symbol öffnen.</li>
+        </ol>
+        <p><b>Jede Woche, ca. 2 Minuten</b></p>
+        <ol>
+          <li><b>HypoApp und ING-App:</b> im Postfach die neuen Abrechnungen bzw. die Depotübersicht öffnen → <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
+          <li><b>myWealth:</b> in Safari die Seite <b>Anlageziel</b> öffnen, ganz nach unten scrollen → <b>Teilen → Drucken</b> → oben <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
+          <li>Hier auf <b>PDFs einlesen</b> tippen, den Ordner EasyDepot öffnen, <b>Auswählen → alle markieren → Öffnen</b>.</li>
+        </ol>
+        <p class="muted small">Die App merkt sich, welche PDFs sie schon kennt. Einfach jedes Mal alle auswählen – nur neue werden gelesen. Der Ordner darf voll bleiben.</p>
+        <p><b>Noch schneller (optional): Kurzbefehl</b></p>
+        <ol class="small">
+          <li>App <b>Kurzbefehle</b> → <b>+</b> → Name „Zu EasyDepot“.</li>
+          <li>Unten auf <b>ⓘ</b> → <b>Im Share-Sheet anzeigen</b> einschalten, Typ nur <b>PDFs</b>.</li>
+          <li>Aktion <b>Datei sichern</b> hinzufügen → Ziel <b>iCloud Drive / EasyDepot</b>, „Fragen, wo gesichert werden soll“ ausschalten.</li>
+        </ol>
+        <p class="muted small">Danach reicht im PDF: <b>Teilen → Zu EasyDepot</b>.</p>
+      </div>
+      <div class="actions"><button data-act="close">Verstanden</button></div>`);
+  }
 
   // ---------- Ansichten ----------
   function render() {
     charts.clear();
     renderInner();
     wireCharts();
+    // auf dem Handy: gewählten Reiter sichtbar machen, falls die Leiste seitlich scrollt
+    const tabs = document.querySelector('.tabs'), on = tabs && tabs.querySelector('.on');
+    if (on && on.offsetLeft + on.offsetWidth > tabs.clientWidth) tabs.scrollLeft = on.offsetLeft - 8;
   }
   function renderInner() {
-    const model = E.buildModel(state.data.snapshots, state.data.depotMeta);
+    const model = E.buildModel(state.data.snapshots, state.data.depotMeta, state.data.trades);
     if (!model.depots.length) {
       const s = state.view.name === 'slot' && slotList(model).find((x) => x.id === state.view.id);
       return s ? renderSlot(model, s) : renderStart(model);
@@ -281,21 +453,14 @@
       ${depotTabs(m, 'home')}
       <div class="card empty">
         <h1>Alle Depots auf einen Blick</h1>
-        <p>Füge eine Depot-Übersicht als PDF hinzu. EasyDepot liest die Positionen und rechnet aus, wie sich das Vermögen entwickelt, ohne dass Käufe als Gewinn zählen.</p>
+        <p>Lies die PDFs deiner Banken ein. EasyDepot rechnet aus, wie sich das Vermögen entwickelt – Käufe und Einzahlungen zählen dabei nicht als Gewinn.</p>
         <div class="actions" style="justify-content:center">
-          <button data-act="pick">PDF hinzufügen</button>
+          <button data-act="pick">PDFs einlesen</button>
           <button class="soft" data-act="demo">Beispiel ansehen</button>
         </div>
-        <p class="muted small" style="margin-top:10px">„Beispiel ansehen“ zeigt erfundene Zahlen, damit du alles ausprobieren kannst. Sie verschwinden, sobald du ein echtes PDF hinzufügst.</p>
-        <div class="howto muted">
-          <b>So bekommst du das PDF von myWealth</b>
-          <ol>
-            <li>Bei myWealth anmelden und die Seite <b>Anlageziel</b> öffnen.</li>
-            <li>Bis ganz unten scrollen, damit alle Positionen geladen sind.</li>
-            <li>Mac: <b>Ablage → Drucken → PDF → Als PDF sichern</b>.<br>iPad: <b>Teilen → Drucken</b>, dann oben <b>Teilen → In Dateien sichern</b>.</li>
-            <li>Hier auf <b>PDF hinzufügen</b> tippen und die Datei auswählen.</li>
-          </ol>
-        </div>
+        <p class="muted small" style="margin-top:10px">„Beispiel ansehen“ zeigt erfundene Zahlen, damit du alles ausprobieren kannst. Sie verschwinden, sobald du ein echtes PDF einliest.</p>
+        ${m.looseTrades.length ? `<div class="note">${m.looseTrades.length} ${m.looseTrades.length === 1 ? 'Abrechnung' : 'Abrechnungen'} eingelesen – siehe Reiter HypoVereinsbank. Für den Depotwert fehlt noch eine Depotübersicht.</div>` : ''}
+        <p style="margin-top:18px"><button class="ghost" data-act="howto">So kommen die PDFs vom Handy in die App ›</button></p>
       </div>
       ${privacyNote()}`;
   }
@@ -303,7 +468,7 @@
   function topBar(back) {
     return `<header class="top">
       ${back ? '<button class="ghost back" data-act="home">‹ Übersicht</button>' : '<div class="brand"><img src="icon.svg" alt=""><b>Easy<span>Depot</span></b></div>'}
-      <button data-act="pick">PDF hinzufügen</button></header>
+      <button data-act="pick">PDFs einlesen</button></header>
       ${state.data.snapshots.some((s) => s.demo) ? `<div class="note demo-bar"><span><b>Beispieldaten</b> – erfundene Zahlen zum Ausprobieren.</span><button class="ghost" data-act="undemo">Beispiel entfernen</button></div>` : ''}
       ${storageOk ? '' : '<div class="note" style="margin-bottom:12px">Dieser Browser erlaubt kein dauerhaftes Speichern. Die Daten gehen beim Schließen verloren – bitte „Sicherung speichern“ nutzen.</div>'}`;
   }
@@ -326,7 +491,14 @@
           ${changeChip('Seit Beginn', m.changeStart, 'ab dem zweiten Stand')}
         </div>
         ${oldest < m.latestDate ? `<div class="note">Nicht alle Depots sind vom selben Tag. Ältester Stand: ${fmtDate(oldest)}.</div>` : ''}
+        ${dueNote(m)}
       </section>
+
+      ${m.depots.some((d) => changeSummary(d.changes)) ? `<section class="card section">
+        <h2>Seit dem letzten Stand</h2>
+        ${m.depots.filter((d) => changeSummary(d.changes)).map((d) => `
+          <button class="chg-link" data-act="depot" data-v="${esc(d.id)}"><b>${esc(slotLabel(m, d))}</b><span>${esc(changeSummary(d.changes))}</span><span class="muted">›</span></button>`).join('')}
+      </section>` : ''}
 
       <section class="card">
         <div class="row-between">
@@ -350,7 +522,7 @@
             <button class="card depot" data-act="depot" data-v="${esc(d.id)}">
               <div><div class="name">${esc(s.label)}</div><div class="sub">${esc(d.custodian || '')}${d.depotNr ? ' · ' + esc(d.depotNr) : ''}</div></div>
               <div><div class="val">${fmtEur(d.value)}</div><div class="chg">${d.change30 ? pill(d.change30.pct) + ' <span class="sub">30 Tage</span>' : d.changeStart ? pill(d.changeStart.pct) : '<span class="pill neutral">1. Stand</span>'}</div></div>
-              <div class="sub">Stand ${fmtDate(d.latest.date)} · ${d.latest.positions.length} Positionen</div>
+              <div class="sub">Stand ${fmtDate(d.latest.date)}${daysAgo(d.latest.date) > 1 ? ` (vor ${daysAgo(d.latest.date)} Tagen)` : ''} · ${d.latest.positions.length} Positionen</div>
               <div class="sub" style="text-align:right">${fmtNum((d.value / m.value) * 100, 0)} % vom Gesamt</div>
               <div class="share"><i style="width:${(d.value / m.value) * 100}%"></i></div>
             </button>`).join('')}
@@ -371,7 +543,7 @@
     rows.sort(sorters[state.sort] || sorters.value);
     const alloc = E.allocation(d.latest);
     const colors = ['var(--c1)', 'var(--c2)', 'var(--c3)', 'var(--c4)', 'var(--c5)', 'var(--c6)'];
-    const tx = d.latest.transactions || [];
+    const tx = E.depotTrades(d).slice(0, 15);
     const posMap = new Map(d.latest.positions.map((p) => [p.isin, p]));
     const anyBuy = rows.some((r) => r.lastBuy);
 
@@ -388,7 +560,10 @@
           <div class="chip"><div class="k">Wertpapiere</div><div class="v">${fmtEur(d.latest.securitiesTotal)}</div><div class="e">${d.latest.positions.length} Positionen</div></div>
           <div class="chip"><div class="k">Konto</div><div class="v">${fmtEur(d.latest.cashTotal)}</div><div class="e">${fmtNum((d.latest.cashTotal / d.value) * 100, 1)} % vom Depot</div></div>
         </div>
+        ${dueNote(m, d)}
       </section>
+
+      ${changesBlock(d)}
 
       <section class="card">
         <div class="row-between">
@@ -409,7 +584,7 @@
           <div><div class="k">Abstand zum Plan</div><div class="v ${cls(pl.gap)}">${fmtSignedEur(pl.gap)}</div>
             <div class="e">${pl.gap < 0 ? 'liegt unter dem Plan' : 'liegt über dem Plan'}</div></div>
         </div>
-        <p class="muted small" style="margin:12px 0 0">Die Zielrendite gilt laut myWealth „nach Kosten und Steuern“ und ist ein Durchschnitt über ${fmtNum(pl.horizonYears || 0, 0)} Jahre. Nach ${pl.years < 1 ? Math.round(pl.years * 12) + ' Monaten' : fmtNum(pl.years, 1) + ' Jahren'} sagt der Abstand noch wenig. Angenommen: kein Geld ein- oder ausgezahlt seit dem Start.
+        <p class="muted small" style="margin:12px 0 0">Die Zielrendite gilt laut myWealth „nach Kosten und Steuern“ und ist ein Durchschnitt über ${fmtNum(pl.horizonYears || 0, 0)} Jahre. Nach ${pl.years < 1 ? Math.round(pl.years * 12) + ' Monaten' : fmtNum(pl.years, 1) + ' Jahren'} sagt der Abstand noch wenig. ${pl.flowSum ? `Seit dem Start ${flowText(pl.flowSum)} – im Plan und im Prozentwert berücksichtigt.` : 'Seit dem Start keine Ein- oder Auszahlung erkannt.'}
         ${pl.goalAmount ? `<br>Ziel im Plan: ${fmtEur(pl.goalAmount)} mit ${pl.goalAge} Jahren.` : ''}
         ${pl.product ? `<br>${esc(pl.product)}${pl.advisor ? ` · Betreuung: ${esc(pl.advisor)}` : ''}` : ''}</p>
       </section>` : ''}
@@ -448,7 +623,7 @@
 
       ${tx.length ? `<section class="card section">
         <h2>Letzte Bewegungen</h2>
-        <p class="muted small" style="margin:-6px 0 6px">Was die Vermögensverwaltung zuletzt gekauft und verkauft hat${d.latest.transactionsInfo ? ` (${d.latest.transactionsInfo.shown} von ${d.latest.transactionsInfo.total} im PDF sichtbar)` : ''}.</p>
+        <p class="muted small" style="margin:-6px 0 6px">Was zuletzt gekauft und verkauft wurde – aus den Depot-PDFs und eingelesenen Abrechnungen.</p>
         ${tx.map((t) => {
           const isBuy = t.qty > 0 && /Kauf/i.test(t.type), isSell = t.qty < 0;
           const cur = posMap.get(t.isin);
@@ -476,6 +651,14 @@
             <button class="danger" data-act="delsnap" data-v="${esc(s.id)}">Löschen</button></div>`).join('')}</div>
       </section>
       <section class="card section">
+        <h2>Abrechnungen und gelesene PDFs</h2>
+        <p class="muted small">${state.data.trades.filter((t) => !t.demo).length} einzelne Kauf-/Verkaufsabrechnungen gespeichert. Die App kennt ${Object.keys(state.data.files).length} PDFs und überspringt sie beim Einlesen.</p>
+        <div class="actions" style="justify-content:flex-start">
+          <button class="soft" data-act="forget">Gelesene PDFs vergessen</button>
+          <button class="danger" data-act="deltrades">Abrechnungen löschen</button>
+        </div>
+      </section>
+      <section class="card section">
         <h2>Sicherung</h2>
         <p class="muted small">Die Daten liegen nur in diesem Browser auf diesem Gerät. Eine Sicherung ist eine kleine Datei, die du z. B. in iCloud ablegen und auf einem anderen Gerät wieder laden kannst.</p>
         <div class="actions" style="justify-content:flex-start">
@@ -492,7 +675,7 @@
       <button class="${state.chartMode === 'perf' ? 'on' : ''}" data-act="mode" data-v="perf">Wertentwicklung %</button></div>`;
   }
   function chartNote(series, approx) {
-    if (series.length < 2) return '<div class="chart-note">Ab dem zweiten Stand entsteht hier eine Kurve. Am besten einmal im Monat ein neues PDF hinzufügen.</div>';
+    if (series.length < 2) return '<div class="chart-note">Ab dem zweiten Stand entsteht hier eine Kurve. Am besten einmal pro Woche neue PDFs einlesen.</div>';
     const what = state.chartMode === 'value'
       ? 'Vermögen in Euro, inklusive Ein- und Auszahlungen.'
       : 'Nur die Wertentwicklung: Käufe und Umschichtungen zählen hier nicht als Gewinn.';
@@ -501,8 +684,8 @@
   }
   // Die drei Depots des Schwagers – feste Reihenfolge, auch wenn noch kein PDF da ist
   const SLOTS = [
-    { id: 'ing', label: 'ING', sub: 'Direkt-Depot', match: (d) => /ing/i.test(d.bank || '') },
-    { id: 'hvb', label: 'HypoVereinsbank', sub: 'Vermögensverwaltung', match: (d) => /hypo|hvb|unicredit/i.test(d.bank || '') },
+    { id: 'ing', label: 'ING', sub: 'Direkt-Depot', match: (d) => /\bING\b|ing-diba/i.test(d.bank || ''), matchTrade: (t) => /\bING\b|ing-diba/i.test(t.bank || '') },
+    { id: 'hvb', label: 'HypoVereinsbank', sub: 'Vermögensverwaltung', match: (d) => /hypo|hvb|unicredit/i.test(d.bank || ''), matchTrade: (t) => /hypo|hvb|unicredit/i.test(t.bank || '') },
     { id: 'mywealth', label: 'myWealth', sub: 'Deutsche Wertpapiertreuhand', match: (d) => d.latest.source === 'mywealth' },
   ];
   const LOREM = 'Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.';
@@ -515,6 +698,16 @@
     });
     for (const d of m.depots) if (!used.has(d.id)) list.push({ id: d.id, label: d.label, sub: d.custodian || '', depot: d });
     return list;
+  }
+  const slotLabel = (m, d) => slotList(m).find((s) => s.depot === d)?.label || d.label;
+
+  // Erinnerung: Stand älter als eine Woche (bei Beispieldaten nie)
+  const DUE_DAYS = 7;
+  function dueNote(m, only) {
+    const due = (only ? [only] : m.depots).filter((d) => !d.latest.demo && daysAgo(d.latest.date) > DUE_DAYS);
+    if (!due.length) return '';
+    return `<div class="note due"><span>Zeit für neue PDFs: ${due.map((d) => `${esc(slotLabel(m, d))} (Stand vor ${daysAgo(d.latest.date)} Tagen)`).join(', ')}</span>
+      <button class="ghost" data-act="pick">PDFs einlesen</button></div>`;
   }
 
   // Wechsel zwischen "Alle Depots" und den einzelnen Depots – immer sichtbar
@@ -529,6 +722,24 @@
   }
 
   function renderSlot(m, s) {
+    const trades = m.looseTrades.filter((t) => s.matchTrade && s.matchTrade(t));
+    if (trades.length) {
+      $app.innerHTML = `
+      ${topBar()}
+      ${depotTabs(m, 'slot:' + s.id)}
+      <section class="card hero">
+        <div class="label">${esc(s.label)} · ${esc(s.sub)}</div>
+        <div class="big muted">Depotwert fehlt noch</div>
+        <p class="muted">Hier sind die eingelesenen Kauf- und Verkaufsabrechnungen. Für Depotwert, Verlauf und Positionen braucht die App zusätzlich eine Depotübersicht als PDF.</p>
+      </section>
+      <section class="card section">
+        <h2>Käufe und Verkäufe</h2>
+        ${tradeList(trades)}
+      </section>
+      ${footerTools()}
+      ${privacyNote()}`;
+      return;
+    }
     $app.innerHTML = `
       ${topBar()}
       ${depotTabs(m, 'slot:' + s.id)}
@@ -546,7 +757,7 @@
   }
 
   function footerTools() {
-    return `<footer class="tools"><button class="ghost" data-act="manage">Stände & Sicherung</button></footer>`;
+    return `<footer class="tools"><button class="ghost" data-act="howto">So kommen die PDFs in die App</button><button class="ghost" data-act="manage">Stände & Sicherung</button></footer>`;
   }
 
   // ---------- Aktionen ----------
@@ -557,18 +768,27 @@
     switch (b.dataset.act) {
       case 'pick': document.getElementById('file').click(); break;
       case 'accept': acceptPending(); break;
-      case 'skip': state.pending.shift(); renderPending(); break;
+      case 'skip': skipPending(); break;
+      case 'accepttrades': acceptTrades(); break;
+      case 'close': closeSheet(); render(); break;
+      case 'howto': showHowto(); break;
+      case 'deltrades':
+        if (confirm('Alle eingelesenen Abrechnungen löschen?')) { state.data.trades = []; for (const [h, f] of Object.entries(state.data.files)) if (f.kind === 'trade') delete state.data.files[h]; save(); render(); }
+        break;
+      case 'forget':
+        if (confirm('Liste der gelesenen PDFs leeren? Beim nächsten Einlesen fragt die App dann wieder bei jedem PDF nach.')) { state.data.files = {}; save(); render(); }
+        break;
       case 'mode': state.chartMode = v; render(); break;
       case 'chartdepot': state.chartDepot = v; render(); break;
       case 'depot': state.view = { name: 'depot', id: v }; state.sort = 'value'; render(); window.scrollTo(0, 0); break;
       case 'home': state.view = { name: 'home' }; render(); window.scrollTo(0, 0); break;
       case 'slot': state.view = { name: 'slot', id: v }; render(); window.scrollTo(0, 0); break;
-      case 'demo': state.data.snapshots = state.data.snapshots.filter((s) => !s.demo).concat([makeDemo()]); save(); state.view = { name: 'home' }; render(); break;
+      case 'demo': state.data.snapshots = state.data.snapshots.filter((s) => !s.demo).concat(makeDemo()); save(); state.view = { name: 'home' }; render(); break;
       case 'undemo': state.data.snapshots = state.data.snapshots.filter((s) => !s.demo); save(); state.view = { name: 'home' }; render(); break;
       case 'manage': state.view = { name: 'manage' }; render(); window.scrollTo(0, 0); break;
       case 'sort': state.sort = v; render(); break;
       case 'delsnap':
-        if (confirm('Diesen Stand löschen?')) { state.data.snapshots = state.data.snapshots.filter((s) => s.id !== v); save(); render(); }
+        if (confirm('Diesen Stand löschen?')) { const s = state.data.snapshots.find((x) => x.id === v); if (s && s.hash) delete state.data.files[s.hash]; state.data.snapshots = state.data.snapshots.filter((x) => x.id !== v); save(); render(); }
         break;
       case 'backup': {
         const blob = new Blob([JSON.stringify(state.data, null, 1)], { type: 'application/json' });
@@ -581,7 +801,7 @@
       }
       case 'restore': document.getElementById('restore').click(); break;
       case 'wipe':
-        if (confirm('Wirklich alle Stände löschen? Das lässt sich nicht rückgängig machen.')) { state.data = { snapshots: [], depotMeta: {} }; save(); state.view = { name: 'home' }; render(); }
+        if (confirm('Wirklich alle Stände löschen? Das lässt sich nicht rückgängig machen.')) { state.data = emptyData(); save(); state.view = { name: 'home' }; render(); }
         break;
     }
   });
@@ -594,7 +814,7 @@
       const d = JSON.parse(await f.text());
       if (!Array.isArray(d.snapshots)) throw new Error();
       if (!confirm(`Sicherung mit ${d.snapshots.length} Ständen laden? Die aktuellen Daten werden ersetzt.`)) return;
-      state.data = { snapshots: d.snapshots, depotMeta: d.depotMeta || {} }; save(); state.view = { name: 'home' }; render();
+      state.data = { ...emptyData(), snapshots: d.snapshots, depotMeta: d.depotMeta || {}, trades: d.trades || [], files: d.files || {} }; save(); state.view = { name: 'home' }; render();
     } catch { alert('Diese Datei ist keine EasyDepot-Sicherung.'); }
   });
 

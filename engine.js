@@ -27,9 +27,23 @@
     return gain / s0.total;
   }
 
+  // Ein- oder Auszahlung zwischen zwei Tageswerten aus dem Diagramm erkennen.
+  // Eine Einzahlung landet auf dem Konto: Konto und Gesamtwert springen um denselben Betrag.
+  // Ein Kauf verschiebt nur Geld vom Konto ins Depot, der Gesamtwert bleibt gleich.
+  function stepFlow(a, b) {
+    if (!(a.value > 0)) return 0;
+    const dT = b.value - a.value;
+    if (a.cash != null && b.cash != null) {
+      const dC = b.cash - a.cash;
+      return Math.abs(dC) > Math.max(0.005 * a.value, 1000) && Math.abs(dC - dT) < 0.3 * Math.abs(dC) ? dC : 0;
+    }
+    return Math.abs(dT) > 0.05 * a.value ? dT : 0;   // ohne Kontowerte: nur sehr große Sprünge
+  }
+
   // Verlauf eines Depots: exakte Stände aus PDFs plus ungefähre Tageswerte aus Diagrammen (myWealth).
   // Zwischen zwei exakten Ständen zählt die Kursentwicklung der Positionen,
-  // bei Diagrammwerten das Verhältnis der Werte (setzt voraus: keine Ein-/Auszahlungen dazwischen).
+  // bei Diagrammwerten das Verhältnis der Werte ohne erkannte Ein- und Auszahlungen.
+  // flow = Geld, das von außen dazukam (oder abging): steckt im Vermögen, aber nicht in der Rendite.
   function depotSeries(snaps) {
     const s = [...snaps].sort(byDate);
     const pts = new Map();
@@ -40,14 +54,23 @@
     const list = [...pts.values()].sort(byDate);
     let idx = 1;
     for (let i = 0; i < list.length; i++) {
+      list[i].flow = 0;
       if (i > 0) {
         const a = list[i - 1], b = list[i];
-        if (a.snap && b.snap) idx *= 1 + periodReturn(a.snap, b.snap);
-        else if (a.value > 0) idx *= b.value / a.value;
+        let r = 1;
+        if (a.snap && b.snap) r = 1 + periodReturn(a.snap, b.snap);
+        else if (a.value > 0) r = (b.value - stepFlow(a, b)) / a.value;
+        idx *= r;
+        b.flow = b.value - a.value * r;
       }
       list[i].index = idx;
     }
     return list;
+  }
+
+  // Summe der Ein-/Auszahlungen nach d0 bis einschließlich d1
+  function flowBetween(series, d0, d1) {
+    return series.reduce((s, p) => (p.date > d0 && p.date <= d1 ? s + (p.flow || 0) : s), 0);
   }
 
   // Veränderung seit einem Stichtag (letzter Punkt am oder vor dem Tag)
@@ -56,7 +79,38 @@
     const last = series[series.length - 1];
     const base = [...series].reverse().find((p) => p.date <= isoDate && p !== last);
     if (!base) return null;
-    return { pct: last.index / base.index - 1, eur: last.value - base.value, since: base.date };
+    return { pct: last.index / base.index - 1, eur: last.value - base.value, since: base.date, flow: flowBetween(series, base.date, last.date) };
+  }
+
+  // Was hat sich zwischen den letzten beiden PDFs im Depot geändert?
+  function changesSinceLast(depot) {
+    const prev = depot.prevSnap, cur = depot.latest;
+    if (!prev) return null;
+    const key = (p) => p.isin || p.name;
+    const before = new Map(prev.positions.map((p) => [key(p), p]));
+    const now = new Map(cur.positions.map((p) => [key(p), p]));
+    const trades = depotTrades(depot).filter((t) => t.date > prev.date && t.date <= cur.date);
+    const tradeFor = (p, sell) => trades.filter((t) => t.isin && t.isin === p.isin && (sell ? t.qty < 0 : t.qty > 0)).sort(byDate).pop() || null;
+    const sold = [], added = [], more = [], less = [];
+    for (const [k, p] of before) if (!now.has(k)) sold.push({ ...p, trade: tradeFor(p, true) });
+    for (const [k, p] of now) {
+      const q = before.get(k);
+      if (!q) { added.push({ ...p, trade: tradeFor(p, false) }); continue; }
+      const dq = p.qty - q.qty;
+      if (q.qty && Math.abs(dq / q.qty) > 0.001) (dq > 0 ? more : less).push({ ...p, dq, trade: tradeFor(p, dq < 0) });
+    }
+    return { since: prev.date, until: cur.date, sold, added, more, less, flow: flowBetween(depot.series, prev.date, cur.date) };
+  }
+
+  // Käufe/Verkäufe eines Depots: aus dem Depot-PDF und aus einzelnen Abrechnungen, ohne Doppelte
+  function depotTrades(depot) {
+    const all = [...(depot.latest.transactions || []), ...(depot.trades || [])];
+    const seen = new Set();
+    return all.filter((t) => {
+      const k = [t.isin, t.date, Math.round(t.qty || 0)].join('|');
+      if (seen.has(k)) return false;
+      seen.add(k); return true;
+    }).sort((a, b) => -byDate(a, b));
   }
   function daysBefore(iso, n) {
     const d = new Date(iso + 'T12:00Z'); d.setUTCDate(d.getUTCDate() - n); return d.toISOString().slice(0, 10);
@@ -68,18 +122,30 @@
     if (!plan || !plan.startAmount || !plan.startDate || plan.targetReturn == null) return null;
     const years = (new Date(depot.latest.date) - new Date(plan.startDate)) / (365.25 * 864e5);
     if (years < 0) return null;
-    const expected = plan.startAmount * Math.pow(1 + plan.targetReturn, years);
+    // Ein-/Auszahlungen nach dem Start wachsen im Plan ab ihrem Datum mit
+    const yrs = (iso) => (new Date(depot.latest.date) - new Date(iso)) / (365.25 * 864e5);
+    const flows = (depot.series || []).filter((p) => p.date > plan.startDate && Math.abs(p.flow || 0) >= 2000);
+    const expected = plan.startAmount * Math.pow(1 + plan.targetReturn, years)
+      + flows.reduce((s, p) => s + p.flow * Math.pow(1 + plan.targetReturn, yrs(p.date)), 0);
     return {
       ...plan,
       years,
       expected,
       actual: depot.value,
       gap: depot.value - expected,
-      sinceStartPct: depot.value / plan.startAmount - 1,
+      flowSum: flows.reduce((s, p) => s + p.flow, 0),
+      sinceStartPct: (depot.value - flows.reduce((s, p) => s + p.flow, 0)) / plan.startAmount - 1,
     };
   }
 
-  function buildModel(snapshots, depotMeta) {
+  // Abrechnung gehört zum Depot mit gleicher Depotnummer, sonst zum Depot derselben Bank
+  const sameBank = (a, b) => /hypo|hvb|unicredit/i.test(a || '') === /hypo|hvb|unicredit/i.test(b || '') && /ing\b/i.test(a || '') === /ing\b/i.test(b || '');
+  function tradeBelongs(t, d) {
+    if (t.depotNr && d.depotNr) return t.depotNr === d.depotNr;
+    return sameBank(t.bank, d.bank);
+  }
+
+  function buildModel(snapshots, depotMeta, trades = []) {
     const groups = new Map();
     for (const s of snapshots) {
       if (!groups.has(s.depotId)) groups.set(s.depotId, []);
@@ -106,9 +172,13 @@
         change30: changeSince(series, daysBefore(last.date, 30)),
         changeStart: series.length > 1 ? changeSince(series, series[0].date) : null,
       };
+      d.trades = trades.filter((t) => tradeBelongs(t, d));
       d.plan = planCompare(d);
+      d.changes = changesSinceLast(d);
       depots.push(d);
     }
+    // Abrechnungen ohne passendes Depot-PDF (z. B. HVB, solange die Übersicht fehlt)
+    const looseTrades = trades.filter((t) => !depots.some((d) => tradeBelongs(t, d))).sort((a, b) => -byDate(a, b));
     depots.sort((a, b) => b.value - a.value);
 
     // Gesamt: alle Stichtage, jedes Depot mit seinem letzten bekannten Stand
@@ -122,15 +192,19 @@
         return pts.length ? pts[pts.length - 1] : null;
       });
       const value = at.reduce((s, p) => s + (p ? p.value : 0), 0);
+      let flow = 0;
       if (prevAt) {
         let base = 0, gain = 0;
         at.forEach((p, i) => {
           const q = prevAt[i];
-          if (p && q) { base += q.value; gain += q.value * (p.index / q.index - 1); }
+          if (p && q) {
+            base += q.value; gain += q.value * (p.index / q.index - 1);
+            if (p !== q) flow += flowBetween(depots[i].series, q.date, p.date);
+          } else if (p && !q) flow += p.value;   // neu erfasstes Depot ist kein Gewinn
         });
         if (base) idx *= 1 + gain / base;
       }
-      total.push({ date: d, value, index: idx, complete: at.every(Boolean), approx: at.some((p) => p && p.approx) });
+      total.push({ date: d, value, index: idx, flow, complete: at.every(Boolean), approx: at.some((p) => p && p.approx) });
       prevAt = at;
     }
     const latestDate = dates[dates.length - 1] || null;
@@ -140,6 +214,7 @@
       value: depots.reduce((s, d) => s + d.value, 0),
       latestDate,
       approx: depots.some((d) => d.approx),
+      looseTrades,
       change30: latestDate ? changeSince(total, daysBefore(latestDate, 30)) : null,
       changeStart: total.length > 1 ? changeSince(total, total[0].date) : null,
     };
@@ -157,7 +232,7 @@
     const prevMap = new Map((prev?.positions || []).map((p) => [p.isin || p.name, p]));
     return s.positions.map((p) => {
       const q = prevMap.get(p.isin || p.name);
-      const lastBuy = (s.transactions || [])
+      const lastBuy = depotTrades(depot)
         .filter((t) => t.isin && t.isin === p.isin && t.qty > 0 && t.price && /Kauf/i.test(t.type))
         .sort(byDate).pop() || null;
       return {
@@ -188,7 +263,7 @@
     return order.filter((k) => m.has(k)).map((k) => ({ label: k, value: m.get(k), share: m.get(k) / total }));
   }
 
-  const api = { buildModel, periodReturn, positionRows, allocation, assetClass, changeSince };
+  const api = { buildModel, periodReturn, positionRows, allocation, assetClass, changeSince, changesSinceLast, depotTrades, depotSeries };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.EasyEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);

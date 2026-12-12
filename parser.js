@@ -40,7 +40,61 @@
   function detect(lines) {
     const text = lines.join('\n');
     if (/wertpapiertreuhand\.de\/mywealth/i.test(text) && /Gesamt Wertpapiere/.test(text)) return 'mywealth';
+    if (/UniCredit Bank/.test(text) && lines.some((l) => /^Wertpapier-Abrechnung(Kauf|Verkauf)/.test(l.replace(/\s+/g, '')))) return 'hvb-trade';
     return null;
+  }
+
+  // ---------- HypoVereinsbank: einzelne Kauf-/Verkaufsabrechnung aus dem Postfach ----------
+  // Feldnamen und Werte stehen in getrennten Blöcken; wir suchen die Werte über ihre Form.
+  function parseHvbTrade(rawLines) {
+    const lines = rawLines.map((l) => l.trim());
+    const warnings = [];
+    const head = lines.find((l) => /^Wertpapier-Abrechnung/.test(l.replace(/\s+/g, ''))) || '';
+    const type = /Verkauf$/.test(head.replace(/\s+/g, '')) ? 'Verkauf' : 'Kauf';
+    const iIsin = lines.findIndex((l) => /^[A-Z]{2}[A-Z0-9]{9}\d$/.test(l));
+    if (iIsin < 2) return { kind: 'error', error: 'In dieser HVB-Abrechnung habe ich das Wertpapier nicht gefunden.' };
+    const isin = lines[iIsin];
+    let name = lines[iIsin - 1];
+    const qtyLine = lines[iIsin - 2];
+    // "ST 2.081" = 2081 Stück (Punkt als Tausendertrennzeichen, auch ohne Komma)
+    const deNum = (s) => parseFloat(s.replace(/\./g, '').replace(',', '.'));
+    let qty = null, nominal = false, m;
+    if ((m = qtyLine.match(/^ST\s+([\d.,]+)$/))) qty = deNum(m[1]);
+    else if ((m = qtyLine.match(/^[A-Z]{3}\s+([\d.,]+)$/))) { qty = deNum(m[1]); nominal = true; }
+    let date = null, wkn = null, price = null, priceCcy = 'EUR', pricePct = false;
+    const extra = [];
+    for (let i = iIsin + 1; i < Math.min(lines.length, iIsin + 14); i++) {
+      const l = lines[i];
+      if (!date && DATE_RE.test(l)) { date = isoDate(l); continue; }
+      if (!wkn && /^[A-Z0-9]{6}$/.test(l) && /[A-Z]/.test(l)) { wkn = l; continue; }
+      if (price == null && (m = l.match(/^([A-Z]{3})\s+([\d.,]+)$/))) { priceCcy = m[1]; price = num(m[2]); continue; }
+      if (price == null && (m = l.match(/^([\d.,]+)\s*%$/))) { price = num(m[1]); pricePct = true; continue; }
+      if (date && !wkn && /[A-Z]{3}/.test(l) && !/^\d+$/.test(l)) extra.push(l);
+    }
+    if (nominal && extra.length) name = joinName([name, extra[0]]);   // Anleihen: "1,45% SPANIEN" + "EO-OBLIGACIONES 17(27)"
+    const amountAfter = (re) => {
+      const i = lines.findIndex((l) => re.test(l));
+      if (i < 0) return null;
+      for (let k = i + 1; k < Math.min(lines.length, i + 5); k++) if (/^-?[\d.]+,\d{2}$/.test(lines[k])) return num(lines[k]);
+      return null;
+    };
+    const value = amountAfter(/^Kurswert$/);
+    const total = amountAfter(/^(Belastung|Gutschrift)\b/);
+    const depotNr = (lines.slice(0, 8).join('\n').match(/^0*(\d{6,12})\s+\d+$/m) || [])[1] || null;
+    const ref = (lines.join('\n').match(/Umsatzreferenz:\s*(\S+)/) || [])[1] || null;
+    const calc = qty != null && price != null ? round2(qty * price / (pricePct ? 100 : 1)) : null;
+    const checks = [
+      { ok: !!(isin && date && qty && price), label: 'Wertpapier, Datum, Stückzahl und Kurs gelesen' },
+      { ok: calc != null && value != null && Math.abs(calc - value) < 0.05, label: 'Stückzahl × Kurs = Kurswert', expected: value, got: calc },
+    ];
+    if (!ref) warnings.push('Keine Umsatzreferenz gefunden – doppelte Abrechnungen erkenne ich dann nur am Inhalt.');
+    return {
+      kind: 'trade', source: 'hvb', bank: 'HypoVereinsbank', depotNr,
+      id: ref || [isin, date, type, qty].join('|'),
+      date, type, isin, wkn, name, qty: type === 'Verkauf' ? -qty : qty, nominal,
+      price, priceCcy, pricePct, value, amount: type === 'Verkauf' ? total : -total,
+      checks, warnings,
+    };
   }
 
   // ---------- myWealth (Deutsche Wertpapiertreuhand, Webseite gedruckt) ----------
@@ -443,6 +497,7 @@
     const pages = Array.isArray(input) ? null : input.pages;
     const kind = detect(lines);
     if (kind === 'mywealth') return parseMyWealth(lines, pages);
+    if (kind === 'hvb-trade') return parseHvbTrade(lines);
     return { kind: 'unknown', checks: [{ ok: false, label: 'Dokument erkannt' }], warnings: ['Dieses PDF kenne ich noch nicht.'] };
   }
 
@@ -521,7 +576,9 @@
       .replace(/­/g, '');
   }
 
-  const api = { parse, detect, parseMyWealth, itemsToLines, itemsToLineObjs, extractPaths, readDocument, _num: num };
+  // Steigt, wenn neue PDF-Arten dazukommen: bisher unbekannte PDFs werden dann erneut gelesen.
+  const VERSION = 2;
+  const api = { VERSION, parse, detect, parseMyWealth, parseHvbTrade, itemsToLines, itemsToLineObjs, extractPaths, readDocument, _num: num };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.EasyParser = api;
 })(typeof window !== 'undefined' ? window : globalThis);
