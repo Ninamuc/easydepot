@@ -41,7 +41,116 @@
     const text = lines.join('\n');
     if (/wertpapiertreuhand\.de\/mywealth/i.test(text) && /Gesamt Wertpapiere/.test(text)) return 'mywealth';
     if (/UniCredit Bank/.test(text) && lines.some((l) => /^Wertpapier-Abrechnung(Kauf|Verkauf)/.test(l.replace(/\s+/g, '')))) return 'hvb-trade';
+    if (/ING-DiBa/.test(text) && /Depotübersicht/.test(text) && /Einstandskurs/.test(text)) return 'ing-overview';
+    if (/ING-DiBa/.test(text) && /^Depotauszug per \d{2}\.\d{2}\.\d{4}/m.test(text) && /Gesamtkurswert/.test(text)) return 'ing-statement';
     return null;
+  }
+
+  // ---------- ING ----------
+  const deNum = (s) => parseFloat(String(s).replace(/\./g, '').replace(',', '.'));
+  const eur = (l) => { const m = String(l).trim().match(/^(-?[\d.]+,\d+)\s*EUR$/); return m ? num(m[1]) : null; };
+  // "1.972.777,83" + "EUR" in getrennten Zeilen zusammenführen
+  function mergeEur(lines) {
+    const out = [];
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i].trim();
+      if (/^-?[\d.]+,\d+$/.test(l) && (lines[i + 1] || '').trim() === 'EUR') { out.push(l + ' EUR'); i++; } else out.push(l);
+    }
+    return out;
+  }
+  const ingClass = (cat, name) => (/gold/i.test(name) ? 'Zertifikate' : cat || 'Aktien');
+
+  // Depotübersicht aus dem Internetbanking / der App (jederzeit aktuell, mit Einstandskursen)
+  function parseIngOverview(rawLines) {
+    const lines = mergeEur(rawLines);
+    const warnings = [];
+    const after = (label) => { const i = lines.indexOf(label); return i > 0 ? lines[i - 1] : null; };   // Wert steht vor seinem Etikett
+    const depotNr = (after('Depotnummer') || '').trim() || null;
+    const holder = after('Kontoinhaber');
+    const dm = (after('Datum') || '').match(/(\d{2}\.\d{2}\.\d{4})/);
+    const date = dm ? isoDate(dm[1]) : null;
+    const noise = /^(Seite|von|\d+|__ __|Depotwert|Depotnummer|Datum|Kontoinhaber|Depotübersicht|Gewinn \/ Verlust|Dieser Beleg.*|© ING-DiBa|AG|\. Alle Rechte vorbehalten|Einstands- und Bewertungskurse.*|Wertpapiername|ISIN|Stück \/|Nominale|Einstandskurs\*|Einstandswert\*|Kurs|Kurswert|Zeit|Handels-|platz|Gewinn\/Verlust|in Prozent)$/;
+    const positions = [];
+    let category = null, nameBuf = [];
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      const cat = l.match(/^(.+?) \((\d+)% des Gesamtwertes\)$/);
+      if (cat) { category = cat[1]; nameBuf = []; i++; continue; }   // nächste Zeile ist die Summe der Gruppe
+      if (l === 'Gesamt') break;
+      if (/^[A-Z]{2}[A-Z0-9]{9}\d$/.test(l)) {
+        const qty = deNum(lines[i + 1]);
+        const unit = lines[i + 2];
+        const money = [];
+        let k = i + 3;
+        while (k < lines.length && money.length < 4) { const v = eur(lines[k]); if (v == null) break; money.push(v); k++; }
+        const [buyPrice, cost, price, value] = money;
+        const name = joinName(nameBuf);
+        positions.push({ isin: l, name, category: ingClass(category, name), qty, unit, price, priceCcy: 'EUR', value, buyPrice, cost });
+        nameBuf = [];
+        // Datum, Handelsplatz, Gewinn/Verlust, Prozent überspringen
+        while (k < lines.length && !/%\.*$/.test(lines[k])) k++;
+        i = k;
+        continue;
+      }
+      if (noise.test(l) || l === holder || eur(l) != null || DATE_RE.test(l) || /^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}$/.test(l) || /EUR \/ /.test(l)) continue;
+      nameBuf.push(l);
+    }
+    const gi = lines.indexOf('Gesamt');
+    const count = gi >= 0 ? +((lines[gi + 1] || '').match(/(\d+)\.?Depotpositionen/) || [])[1] : null;
+    const tail = gi >= 0 ? lines.slice(gi + 1, gi + 6).map(eur).filter((v) => v != null) : [];
+    const totalCost = tail[0], total = tail[1];
+    const sum = round2(positions.reduce((s, p) => s + (p.value || 0), 0));
+    positions.forEach((p) => (p.weight = total ? round2((p.value / total) * 100) : null));
+    const bad = positions.filter((p) => !(p.qty && p.price && p.value) || Math.abs(p.qty * p.price / p.value - 1) > 0.005);
+    const checks = [
+      { ok: !!date && !!depotNr, label: 'Datum und Depotnummer gelesen' },
+      { ok: count === positions.length, label: `Anzahl Positionen (${positions.length})`, expected: count, got: positions.length },
+      { ok: total != null && Math.abs(sum - total) < 0.05, label: 'Summe der Positionen = Depotwert', expected: total, got: sum },
+      { ok: !bad.length, label: 'Stück × Kurs = Kurswert bei jeder Position', expected: 0, got: bad.length },
+    ];
+    return {
+      kind: 'snapshot', source: 'ing', bank: 'ING', custodian: 'ING-DiBa', depotId: 'ing-' + depotNr, depotNr, date,
+      positions, cash: [], securitiesTotal: total, cashTotal: 0, total, totalCost, transactions: [],
+      checks, warnings,
+    };
+  }
+
+  // Depotauszug (kommt quartalsweise ins Postfach)
+  function parseIngStatement(rawLines) {
+    const lines = mergeEur(rawLines);
+    const warnings = [];
+    const date = isoDate((lines.join('\n').match(/^Depotauszug per (\d{2}\.\d{2}\.\d{4})/m) || [])[1]);
+    const ni = lines.indexOf('Direkt-Depot Nr.:');
+    const depotNr = ni >= 0 ? lines[ni + 1] : null;
+    const positions = [];
+    for (let i = 0; i < lines.length - 3; i++) {
+      const m = lines[i + 1].match(/^(Stück|Nominale)\s+(.+)$/);
+      if (!/^[\d.]+(,\d+)?$/.test(lines[i]) || !m) continue;
+      const price = eur(lines[i + 2]), value = eur(lines[i + 3]);
+      let isin = null;
+      for (let k = i + 4; k < Math.min(lines.length, i + 10); k++) {
+        const im = lines[k].match(/^([A-Z]{2}[A-Z0-9]{9}\d)\s*\(/);
+        if (im) { isin = im[1]; break; }
+      }
+      positions.push({ isin, name: m[2], category: ingClass(null, m[2]), qty: deNum(lines[i]), unit: m[1], price, priceCcy: 'EUR', value });
+      i += 3;
+    }
+    const ti = lines.indexOf('Gesamtkurswert');
+    const total = ti >= 0 ? eur(lines[ti + 1]) : null;
+    const count = +((lines.join('\n').match(/Anzahl Posten:\s*(\d+)/) || [])[1]);
+    const sum = round2(positions.reduce((s, p) => s + (p.value || 0), 0));
+    positions.forEach((p) => (p.weight = total ? round2((p.value / total) * 100) : null));
+    const checks = [
+      { ok: !!date && !!depotNr, label: 'Datum und Depotnummer gelesen' },
+      { ok: count === positions.length, label: `Anzahl Positionen (${positions.length})`, expected: count, got: positions.length },
+      { ok: total != null && Math.abs(sum - total) < 0.05, label: 'Summe der Positionen = Gesamtkurswert', expected: total, got: sum },
+      { ok: positions.every((p) => p.isin), label: 'ISIN bei jeder Position' },
+    ];
+    return {
+      kind: 'snapshot', source: 'ing', bank: 'ING', custodian: 'ING-DiBa', depotId: 'ing-' + depotNr, depotNr, date,
+      positions, cash: [], securitiesTotal: total, cashTotal: 0, total, transactions: [],
+      checks, warnings,
+    };
   }
 
   // ---------- HypoVereinsbank: einzelne Kauf-/Verkaufsabrechnung aus dem Postfach ----------
@@ -498,6 +607,8 @@
     const kind = detect(lines);
     if (kind === 'mywealth') return parseMyWealth(lines, pages);
     if (kind === 'hvb-trade') return parseHvbTrade(lines);
+    if (kind === 'ing-overview') return parseIngOverview(lines);
+    if (kind === 'ing-statement') return parseIngStatement(lines);
     return { kind: 'unknown', checks: [{ ok: false, label: 'Dokument erkannt' }], warnings: ['Dieses PDF kenne ich noch nicht.'] };
   }
 
@@ -577,8 +688,8 @@
   }
 
   // Steigt, wenn neue PDF-Arten dazukommen: bisher unbekannte PDFs werden dann erneut gelesen.
-  const VERSION = 2;
-  const api = { VERSION, parse, detect, parseMyWealth, parseHvbTrade, itemsToLines, itemsToLineObjs, extractPaths, readDocument, _num: num };
+  const VERSION = 3;
+  const api = { VERSION, parse, detect, parseMyWealth, parseHvbTrade, parseIngOverview, parseIngStatement, itemsToLines, itemsToLineObjs, extractPaths, readDocument, _num: num };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.EasyParser = api;
 })(typeof window !== 'undefined' ? window : globalThis);

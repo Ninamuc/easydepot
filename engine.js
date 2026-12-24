@@ -173,6 +173,9 @@
         changeStart: series.length > 1 ? changeSince(series, series[0].date) : null,
       };
       d.trades = trades.filter((t) => tradeBelongs(t, d));
+      // lesbare Namen: "ASML Holding N.V." (Depotauszug) statt "ASML HOLDINGEO -,09" (Übersicht)
+      d.names = new Map();
+      for (const s of sorted) for (const p of s.positions) if (p.isin && /[a-zäöü]/.test(p.name || '')) d.names.set(p.isin, p.name);
       d.plan = planCompare(d);
       d.changes = changesSinceLast(d);
       depots.push(d);
@@ -235,11 +238,15 @@
       const lastBuy = depotTrades(depot)
         .filter((t) => t.isin && t.isin === p.isin && t.qty > 0 && t.price && /Kauf/i.test(t.type))
         .sort(byDate).pop() || null;
+      // seit Kauf: aus einer Abrechnung, sonst aus dem Einstandskurs der Bank (ING)
+      const sinceBuy = lastBuy ? { date: lastBuy.date, price: lastBuy.price, pct: p.price / lastBuy.price - 1 }
+        : p.buyPrice ? { date: null, price: p.buyPrice, pct: p.price / p.buyPrice - 1 } : null;
       return {
         ...p,
+        name: depot.names?.get(p.isin) || p.name,
         changePct: q && q.price ? p.price / q.price - 1 : null,
         isNew: prev ? !q : false,
-        lastBuy: lastBuy ? { date: lastBuy.date, price: lastBuy.price, pct: p.price / lastBuy.price - 1 } : null,
+        lastBuy: sinceBuy,
       };
     });
   }

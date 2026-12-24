@@ -118,7 +118,7 @@
       return;
     }
     if (r.kind !== 'snapshot') {
-      const msg = r.kind === 'error' ? r.error : 'Diese Art von PDF kenne ich noch nicht. Bisher liest EasyDepot die myWealth-Übersicht (Seite „Anlageziel“, gedruckt mit „Als PDF sichern“) und Kauf-/Verkaufsabrechnungen der HypoVereinsbank.';
+      const msg = r.kind === 'error' ? r.error : 'Diese Art von PDF kenne ich noch nicht. Bisher liest EasyDepot: die myWealth-Übersicht (Seite „Anlageziel“, gedruckt mit „Als PDF sichern“), die ING-Depotübersicht und den ING-Depotauszug sowie Kauf-/Verkaufsabrechnungen der HypoVereinsbank.';
       showSheet(`<h2>Nicht erkannt</h2><p class="muted small">${esc(r.fileName)}</p>${knownNote}<p>${esc(msg)}</p>
         <div class="actions">${more}<button data-act="skip">OK</button></div>`);
       return;
@@ -137,7 +137,7 @@
         <tr><td>Depot</td><td>${esc(r.depotNr || '–')}${r.custodian ? `<div class="meta">${esc(r.custodian)}</div>` : ''}</td></tr>
         <tr><td>Positionen</td><td>${r.positions.length}</td></tr>
         <tr><td>Wertpapiere</td><td>${fmtEur(r.securitiesTotal, 2)}</td></tr>
-        <tr><td>Konto</td><td>${fmtEur(r.cashTotal, 2)}</td></tr>
+        ${r.cash?.length ? `<tr><td>Konto</td><td>${fmtEur(r.cashTotal, 2)}</td></tr>` : ""}
         <tr><td><b>Gesamt</b></td><td><b>${fmtEur(r.total, 2)}</b></td></tr>
         ${r.history ? `<tr><td>Verlauf</td><td>${r.history.points.length} Werte seit ${fmtDate(r.history.points[0].date)}<div class="meta">aus dem Diagramm der Seite zurückgerechnet, ca.</div></td></tr>` : ''}
         ${r.transactions?.length ? `<tr><td>Bewegungen</td><td>${r.transactions.length}${r.transactionsInfo ? ` von ${r.transactionsInfo.total}` : ''}</td></tr>` : ''}
@@ -348,6 +348,8 @@
     if (!flow || Math.abs(flow) < 2000) return '';
     return flow > 0 ? `eingezahlt ${fmtSignedEur(flow)}` : `ausgezahlt ${fmtSignedEur(flow)}`;
   }
+  // Liegt der Vergleichsstand viel weiter zurück als 30 Tage, ehrlich benennen
+  const label30 = (ch, end) => (ch && (new Date(end) - new Date(ch.since)) / 864e5 > 45 ? 'Seit letztem Stand' : 'Letzte 30 Tage');
   const pill = (x) => `<span class="pill ${cls(x)}">${fmtPct(x)}</span>`;
   const daysAgo = (iso) => Math.round((Date.now() - new Date(iso + 'T12:00').getTime()) / 864e5);
 
@@ -480,7 +482,7 @@
         <div class="label">Gesamtvermögen aller Depots · ${n} von ${slotList(m).length} erfasst · Stand ${fmtDate(m.latestDate)}</div>
         <div class="big">${fmtEur(m.value)}</div>
         <div class="chips">
-          ${changeChip('Letzte 30 Tage', m.change30, 'braucht ältere Stände')}
+          ${changeChip(label30(m.change30, m.latestDate), m.change30, 'braucht ältere Stände')}
           ${changeChip('Seit Beginn', m.changeStart, 'ab dem zweiten Stand')}
         </div>
         ${oldest < m.latestDate ? `<div class="note">Nicht alle Depots sind vom selben Tag. Ältester Stand: ${fmtDate(oldest)}.</div>` : ''}
@@ -548,10 +550,10 @@
         <div class="label">${esc(d.custodian || d.label)} · Depot ${esc(d.depotNr || '')} · Stand ${fmtDate(d.latest.date)}</div>
         <div class="big">${fmtEur(d.value)}</div>
         <div class="chips">
-          ${changeChip('Letzte 30 Tage', d.change30, 'braucht ältere Stände')}
+          ${changeChip(label30(d.change30, d.latest.date), d.change30, 'braucht ältere Stände')}
           ${changeChip('Seit Beginn', d.changeStart, 'ab dem zweiten Stand')}
           <div class="chip"><div class="k">Wertpapiere</div><div class="v">${fmtEur(d.latest.securitiesTotal)}</div><div class="e">${d.latest.positions.length} Positionen</div></div>
-          <div class="chip"><div class="k">Konto</div><div class="v">${fmtEur(d.latest.cashTotal)}</div><div class="e">${fmtNum((d.latest.cashTotal / d.value) * 100, 1)} % vom Depot</div></div>
+          ${d.latest.cash?.length ? `<div class="chip"><div class="k">Konto</div><div class="v">${fmtEur(d.latest.cashTotal)}</div><div class="e">${fmtNum((d.latest.cashTotal / d.value) * 100, 1)} % vom Depot</div></div>` : ""}
         </div>
         ${dueNote(m, d)}
       </section>
@@ -608,8 +610,8 @@
               <td>${fmtEur(r.value)}</td>
               <td class="hide-sm">${fmtNum(r.weight, 1)} %</td>
               <td>${hasChange
-                ? (r.isNew ? '<span class="pill new">neu</span>' : pill(r.changePct))
-                : (r.lastBuy ? `${pill(r.lastBuy.pct)}<div class="meta">Kauf ${fmtDateShort(r.lastBuy.date)} zu ${fmtNum(r.lastBuy.price)} €</div>` : '<span class="muted">–</span>')}</td>
+                ? (r.isNew ? '<span class="pill new">neu</span>' : pill(r.changePct)) + (r.lastBuy ? `<div class="meta">seit Kauf ${fmtPct(r.lastBuy.pct, 1)}</div>` : '')
+                : (r.lastBuy ? `${pill(r.lastBuy.pct)}<div class="meta">${r.lastBuy.date ? `Kauf ${fmtDateShort(r.lastBuy.date)} zu` : 'Einstand'} ${fmtPrice(r.lastBuy.price)} €</div>` : '<span class="muted">–</span>')}</td>
             </tr>`).join('')}</tbody>
         </table>
       </section>
