@@ -601,6 +601,63 @@
     return h.length >= 3 ? { points: h, approx: true, source: 'Diagramm' } : null;
   }
 
+  // ---------- MoneyMoney: CSV-Export eines Depots ----------
+  // Spalten: Handelstag;Name;ISIN;WKN;Stückzahl;Einheit;Kaufkurs;…;Kurs;Kurswährung;Wert;Währung;…
+  // Die Datei sagt nicht, zu welcher Bank sie gehört: das wählt man beim Einlesen.
+  function splitCsv(line) {
+    const out = []; let cur = '', q = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (q) { if (ch === '"') { if (line[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += ch; }
+      else if (ch === '"') q = true;
+      else if (ch === ';') { out.push(cur); cur = ''; }
+      else cur += ch;
+    }
+    out.push(cur);
+    return out.map((s) => s.trim());
+  }
+  const isMoneyMoneyCsv = (text) => /^\uFEFF?"?Handelstag"?;"?Name"?;"?ISIN"?/.test(text);
+  function parseMoneyMoneyCsv(text) {
+    const rows = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim()).map(splitCsv);
+    const head = rows.shift().map((h) => h.toLowerCase());
+    const col = (name) => head.indexOf(name);
+    const c = { date: col('handelstag'), name: col('name'), isin: col('isin'), wkn: col('wkn'), qty: col('stückzahl'), unit: col('einheit'),
+      buy: col('kaufkurs'), price: col('kurs'), ccy: col('kurswährung'), value: col('wert') };
+    const n = (s) => (s == null || s === '' ? null : deNum(s));
+    const toIso = (d) => { const m = String(d).match(/^(\d{2})\.(\d{2})\.(\d{4})$/); return m ? `${m[3]}-${m[2]}-${m[1]}` : null; };
+    const positions = [];
+    let date = null, qtyOk = true;
+    for (const r of rows) {
+      if (!r[c.isin]) continue;
+      const qty = n(r[c.qty]), price = n(r[c.price]), value = n(r[c.value]), buyPrice = n(r[c.buy]);
+      const pct = r[c.ccy] === '%';
+      const unitCcy = /^[A-Z]{3}$/.test(r[c.unit] || '') ? r[c.unit] : null;
+      const nominal = pct || !!unitCcy;
+      const d = toIso(r[c.date]);
+      if (d && (!date || d > date)) date = d;
+      const calc = qty * price / (pct ? 100 : 1);
+      // Fremdwährungs-Anleihen: Wert schon in Euro umgerechnet, daher nicht nachrechenbar
+      if ((!unitCcy || unitCcy === 'EUR') && !(Math.abs(calc - value) <= Math.max(0.05, value * 0.005))) qtyOk = false;
+      positions.push({
+        isin: r[c.isin], wkn: r[c.wkn] || undefined, name: r[c.name], category: nominal ? 'Anleihe' : '',
+        qty, unit: nominal ? (unitCcy || 'EUR') + ' nominal' : 'Stück', price, priceCcy: pct ? '%' : r[c.ccy] || 'EUR', value,
+        buyPrice: buyPrice || undefined, cost: buyPrice && !(unitCcy && unitCcy !== 'EUR') ? Math.round(buyPrice * qty / (pct ? 100 : 1) * 100) / 100 : undefined,
+      });
+    }
+    const total = Math.round(positions.reduce((a, p) => a + p.value, 0) * 100) / 100;
+    positions.forEach((p) => { p.weight = total ? Math.round((p.value / total) * 10000) / 100 : null; });
+    const checks = [
+      { ok: !!date, label: 'Datum gelesen' },
+      { ok: positions.length > 0 && positions.length === rows.length, label: `Jede Zeile ist eine Position (${positions.length})`, expected: rows.length, got: positions.length },
+      { ok: positions.every((p) => /^[A-Z]{2}[A-Z0-9]{9}\d$/.test(p.isin)), label: 'ISIN bei jeder Position' },
+      { ok: qtyOk, label: 'Stück × Kurs = Wert bei jeder Position' },
+    ];
+    return {
+      kind: 'snapshot', source: 'moneymoney', needsDepot: true, bank: null, depotId: null, depotNr: null, date,
+      positions, cash: [], securitiesTotal: total, cashTotal: 0, total, transactions: [], checks, warnings: [],
+    };
+  }
+
   function parse(input) {
     const lines = Array.isArray(input) ? input : input.lines;
     const pages = Array.isArray(input) ? null : input.pages;
@@ -688,8 +745,8 @@
   }
 
   // Steigt, wenn neue PDF-Arten dazukommen: bisher unbekannte PDFs werden dann erneut gelesen.
-  const VERSION = 3;
-  const api = { VERSION, parse, detect, parseMyWealth, parseHvbTrade, parseIngOverview, parseIngStatement, itemsToLines, itemsToLineObjs, extractPaths, readDocument, _num: num };
+  const VERSION = 4;
+  const api = { VERSION, parse, detect, parseMyWealth, parseHvbTrade, parseIngOverview, parseIngStatement, parseMoneyMoneyCsv, isMoneyMoneyCsv, itemsToLines, itemsToLineObjs, extractPaths, readDocument, _num: num };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.EasyParser = api;
 })(typeof window !== 'undefined' ? window : globalThis);

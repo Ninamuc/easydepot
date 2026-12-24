@@ -64,9 +64,9 @@
 
   // Mehrere PDFs auf einmal: bekannte werden übersprungen, Abrechnungen gesammelt bestätigt
   async function handleFiles(files) {
-    const list = [...files].filter((f) => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
+    const list = [...files].filter((f) => /\.(pdf|csv)$/i.test(f.name) || f.type === 'application/pdf' || f.type === 'text/csv');
     if (!list.length) return;
-    showSheet(`<h2>${list.length === 1 ? 'PDF wird' : list.length + ' PDFs werden'} gelesen …</h2><p class="muted small">${esc(list.map((f) => f.name).join(', '))}</p>`);
+    showSheet(`<h2>${list.length === 1 ? 'Datei wird' : list.length + ' Dateien werden'} gelesen …</h2><p class="muted small">${esc(list.map((f) => f.name).join(', '))}</p>`);
     const results = [], trades = [];
     let known = 0;
     for (const f of list) {
@@ -75,8 +75,15 @@
         const buf = new Uint8Array(await f.arrayBuffer());
         hash = await fileHash(buf);
         if (alreadyRead(hash)) { known++; continue; }
-        const input = await pdfLines(buf);
-        const r = input.lines.length > 20 ? P.parse(input) : { kind: 'error', error: 'Im PDF ist kein lesbarer Text, nur Bilder. Bitte beim Drucken „Als PDF sichern“ verwenden, nicht PDF24 oder Microsoft Print to PDF.' };
+        let r;
+        if (/\.csv$/i.test(f.name) || f.type === 'text/csv') {
+          const text = new TextDecoder('utf-8').decode(buf);
+          r = P.isMoneyMoneyCsv(text) ? P.parseMoneyMoneyCsv(text) : { kind: 'error', error: 'Diese CSV-Datei kenne ich nicht. EasyDepot liest den Depot-Export aus MoneyMoney.' };
+          if (r.needsDepot) { r.stem = csvStem(f.name); r.guess = guessSlot(r); }
+        } else {
+          const input = await pdfLines(buf);
+          r = input.lines.length > 20 ? P.parse(input) : { kind: 'error', error: 'Im PDF ist kein lesbarer Text, nur Bilder. Bitte beim Drucken „Als PDF sichern“ verwenden, nicht PDF24 oder Microsoft Print to PDF.' };
+        }
         r.fileName = f.name; r.hash = hash;
         (r.kind === 'trade' ? trades : results).push(r);
       } catch (e) {
@@ -91,6 +98,37 @@
       return;
     }
     renderPending();
+  }
+
+  // MoneyMoney-Export: Bank steht nicht in der Datei. Zuordnung über frühere Wahl (Dateiname ohne Datum) oder gleiche ISINs.
+  const csvStem = (name) => name.replace(/\.csv$/i, '').replace(/[\d_\-\s.]+$/, '').toLowerCase();
+  const snapSlot = (s) => (s.source === 'mywealth' || /mywealth/i.test(s.bank || '') ? 'mywealth' : /hypo|hvb|unicredit/i.test(s.bank || '') ? 'hvb' : /\bING\b|ing-diba/i.test(s.bank || '') ? 'ing' : null);
+  function guessSlot(r) {
+    const map = state.data.csvMap || {};
+    if (map[r.stem]) return map[r.stem];
+    const isins = new Set(r.positions.map((p) => p.isin));
+    let best = null, bestShare = 0.5;
+    for (const id of ['ing', 'hvb', 'mywealth']) {
+      const snaps = state.data.snapshots.filter((s) => !s.demo && snapSlot(s) === id).sort((a, b) => (a.date < b.date ? 1 : -1));
+      if (!snaps.length) continue;
+      const share = snaps[0].positions.filter((p) => isins.has(p.isin)).length / Math.max(snaps[0].positions.length, isins.size);
+      if (share > bestShare) { best = id; bestShare = share; }
+    }
+    return best;
+  }
+  function assignSlot(r, id) {
+    const prev = state.data.snapshots.filter((s) => !s.demo && snapSlot(s) === id).sort((a, b) => (a.date < b.date ? 1 : -1))[0];
+    const hvbTrade = state.data.trades.find((t) => !t.demo && /hypo|hvb|unicredit/i.test(t.bank || '') && t.depotNr);
+    const base = { ing: { bank: 'ING', custodian: 'ING-DiBa', depotId: 'ing' },
+      hvb: { bank: 'HypoVereinsbank', depotId: 'hvb' + (hvbTrade ? '-' + hvbTrade.depotNr : ''), depotNr: hvbTrade?.depotNr || null },
+      mywealth: { bank: 'myWealth', custodian: 'DAB BNP Paribas', depotId: 'mywealth' } }[id];
+    Object.assign(r, base, prev ? { bank: prev.bank, custodian: prev.custodian, depotId: prev.depotId, depotNr: prev.depotNr } : {});
+    // Kategorie (Aktien, Gold …) aus früheren Ständen übernehmen, die CSV hat keine
+    const cat = new Map();
+    state.data.snapshots.filter((s) => !s.demo && snapSlot(s) === id).forEach((s) => s.positions.forEach((p) => { if (p.category) cat.set(p.isin, p.category); }));
+    r.positions.forEach((p) => { if (!p.category && cat.has(p.isin)) p.category = cat.get(p.isin); });
+    delete r.needsDepot; delete r.guess;
+    state.data.csvMap = { ...(state.data.csvMap || {}), [r.stem]: id };
   }
 
   function renderPending() {
@@ -118,23 +156,24 @@
       return;
     }
     if (r.kind !== 'snapshot') {
-      const msg = r.kind === 'error' ? r.error : 'Diese Art von PDF kenne ich noch nicht. Bisher liest EasyDepot: die myWealth-Übersicht (Seite „Anlageziel“, gedruckt mit „Als PDF sichern“), die ING-Depotübersicht und den ING-Depotauszug sowie Kauf-/Verkaufsabrechnungen der HypoVereinsbank.';
+      const msg = r.kind === 'error' ? r.error : 'Diese Art von PDF kenne ich noch nicht. Bisher liest EasyDepot: die myWealth-Übersicht (Seite „Anlageziel“, gedruckt mit „Als PDF sichern“), die ING-Depotübersicht und den ING-Depotauszug, Kauf-/Verkaufsabrechnungen der HypoVereinsbank und Depot-Exporte (CSV) aus MoneyMoney.';
       showSheet(`<h2>Nicht erkannt</h2><p class="muted small">${esc(r.fileName)}</p>${knownNote}<p>${esc(msg)}</p>
         <div class="actions">${more}<button data-act="skip">OK</button></div>`);
       return;
     }
     const allOk = r.checks.every((c) => c.ok);
+    const depotPick = r.needsDepot ? `<tr><td>Depot</td><td><select id="slotpick">${r.guess ? '' : '<option value="">bitte wählen</option>'}${[['ing', 'ING'], ['hvb', 'HypoVereinsbank'], ['mywealth', 'myWealth']].map(([id, l]) => `<option value="${id}"${r.guess === id ? ' selected' : ''}>${l}</option>`).join('')}</select><div class="meta">aus MoneyMoney${r.guess ? ', erkannt' : ' – zu welchem Depot gehört die Datei?'}</div></td></tr>` : '';
     const exists = state.data.snapshots.some((s) => s.depotId === r.depotId && s.date === r.date);
     const checks = r.checks.map((c) => `<div class="check"><span class="i ${c.ok ? 'up' : 'down'}">${c.ok ? '✓' : '✗'}</span>
         <span>${esc(c.label)}${c.ok ? '' : ` – erwartet ${typeof c.expected === 'number' ? fmtEur(c.expected, 2) : esc(c.expected)}, gelesen ${typeof c.got === 'number' ? fmtEur(c.got, 2) : esc(c.got)}`}</span></div>`).join('');
     const warn = r.warnings.map((w) => `<div class="note">${esc(w)}</div>`).join('');
     showSheet(`
-      <h2>${esc(r.bank)} erkannt</h2>
+      <h2>${r.needsDepot ? 'Depot-Export erkannt' : esc(r.bank) + ' erkannt'}</h2>
       <p class="muted small">${esc(r.fileName)}</p>
       ${knownNote}
       <table>
         <tr><td>Stand</td><td>${fmtDate(r.date)}</td></tr>
-        <tr><td>Depot</td><td>${esc(r.depotNr || '–')}${r.custodian ? `<div class="meta">${esc(r.custodian)}</div>` : ''}</td></tr>
+        ${depotPick || `<tr><td>Depot</td><td>${esc(r.depotNr || '–')}${r.custodian ? `<div class="meta">${esc(r.custodian)}</div>` : ''}</td></tr>`}
         <tr><td>Positionen</td><td>${r.positions.length}</td></tr>
         <tr><td>Wertpapiere</td><td>${fmtEur(r.securitiesTotal, 2)}</td></tr>
         ${r.cash?.length ? `<tr><td>Konto</td><td>${fmtEur(r.cashTotal, 2)}</td></tr>` : ""}
@@ -151,8 +190,14 @@
   }
 
   function acceptPending() {
-    const r = state.pending.shift();
-    const { checks, warnings, kind, ...snap } = r;
+    const r = state.pending[0];
+    if (r.needsDepot) {
+      const id = document.getElementById('slotpick')?.value;
+      if (!id) { alert('Bitte zuerst das Depot wählen.'); return; }
+      assignSlot(r, id);
+    }
+    state.pending.shift();
+    const { checks, warnings, kind, stem, ...snap } = r;
     snap.id = snap.depotId + '@' + snap.date;
     snap.importedAt = new Date().toISOString();
     rememberFile(r.hash, r.fileName, 'snapshot');
@@ -338,10 +383,10 @@
   }
 
   // ---------- Bausteine ----------
-  function changeChip(label, ch, emptyText) {
+  function changeChip(label, ch, emptyText, total) {
     if (!ch) return `<div class="chip"><div class="k">${label}</div><div class="v muted">–</div><div class="e">${emptyText}</div></div>`;
     return `<div class="chip"><div class="k">${label} (${fmtDate(ch.since)})</div><div class="v ${cls(ch.pct)}">${fmtPct(ch.pct)}</div>
-      <div class="e">Vermögen ${fmtSignedEur(ch.eur)}${flowText(ch.flow) ? `<br>davon ${flowText(ch.flow)}` : ''}</div></div>`;
+      <div class="e">Vermögen ${fmtSignedEur(ch.eur)}${flowText(ch.flow) ? `<br>davon ${total && ch.flow > 0 ? 'neu erfasst oder eingezahlt ' + fmtSignedEur(ch.flow) : flowText(ch.flow)}` : ''}</div></div>`;
   }
   // Ein-/Auszahlungen nur nennen, wenn sie ins Gewicht fallen (kleine Reste sind Rundung, Zinsen, Ausschüttungen)
   function flowText(flow) {
@@ -482,8 +527,8 @@
         <div class="label">Gesamtvermögen aller Depots · ${n} von ${slotList(m).length} erfasst · Stand ${fmtDate(m.latestDate)}</div>
         <div class="big">${fmtEur(m.value)}</div>
         <div class="chips">
-          ${changeChip(label30(m.change30, m.latestDate), m.change30, 'braucht ältere Stände')}
-          ${changeChip('Seit Beginn', m.changeStart, 'ab dem zweiten Stand')}
+          ${changeChip(label30(m.change30, m.latestDate), m.change30, 'braucht ältere Stände', true)}
+          ${changeChip('Seit Beginn', m.changeStart, 'ab dem zweiten Stand', true)}
         </div>
         ${oldest < m.latestDate ? `<div class="note">Nicht alle Depots sind vom selben Tag. Ältester Stand: ${fmtDate(oldest)}.</div>` : ''}
         ${dueNote(m)}
@@ -681,7 +726,7 @@
   const SLOTS = [
     { id: 'ing', label: 'ING', sub: 'Direkt-Depot', match: (d) => /\bING\b|ing-diba/i.test(d.bank || ''), matchTrade: (t) => /\bING\b|ing-diba/i.test(t.bank || '') },
     { id: 'hvb', label: 'HypoVereinsbank', sub: 'Vermögensverwaltung', match: (d) => /hypo|hvb|unicredit/i.test(d.bank || ''), matchTrade: (t) => /hypo|hvb|unicredit/i.test(t.bank || '') },
-    { id: 'mywealth', label: 'myWealth', sub: 'Deutsche Wertpapiertreuhand', match: (d) => d.latest.source === 'mywealth' },
+    { id: 'mywealth', label: 'myWealth', sub: 'Deutsche Wertpapiertreuhand', match: (d) => d.latest.source === 'mywealth' || /mywealth/i.test(d.bank || '') },
   ];
   const LOREM = 'Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.';
   function slotList(m) {
