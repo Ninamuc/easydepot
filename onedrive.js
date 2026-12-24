@@ -4,7 +4,7 @@
 (function () {
   'use strict';
   // Anwendungs-ID aus der App-Registrierung bei Microsoft (nicht geheim). Leer = Funktion aus.
-  const CLIENT_ID = '';
+  const CLIENT_ID = '9748c9bd-3bd1-4660-b530-90c4f12d5825';
   const AUTHORITY = 'https://login.microsoftonline.com/common/oauth2/v2.0';
   const SCOPE = 'offline_access Files.Read User.Read';
   const GRAPH = 'https://graph.microsoft.com/v1.0';

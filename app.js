@@ -859,7 +859,8 @@
     if (!state.pending.length) render();
   }
   function cloudLine() {
-    if (!C || !C.configured() || !C.connected()) return '';
+    if (!C || !C.configured()) return '';
+    if (!C.connected()) return '<div class="cloud-line" id="cloudline"><span>☁︎ Neue Dateien aus OneDrive automatisch einlesen</span><button class="ghost" data-act="cloudlogin">Mit OneDrive verbinden</button></div>';
     const cfg = cloudCfg();
     const relogin = C.needsLogin();
     const msg = state.cloudMsg || (cfg.lastSync ? `OneDrive geprüft ${new Date(cfg.lastSync).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}` : 'OneDrive verbunden');
