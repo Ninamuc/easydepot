@@ -63,10 +63,10 @@
   }
 
   // Mehrere PDFs auf einmal: bekannte werden übersprungen, Abrechnungen gesammelt bestätigt
-  async function handleFiles(files) {
+  async function handleFiles(files, opts = {}) {
     const list = [...files].filter((f) => /\.(pdf|csv)$/i.test(f.name) || f.type === 'application/pdf' || f.type === 'text/csv');
-    if (!list.length) return;
-    showSheet(`<h2>${list.length === 1 ? 'Datei wird' : list.length + ' Dateien werden'} gelesen …</h2><p class="muted small">${esc(list.map((f) => f.name).join(', '))}</p>`);
+    if (!list.length) return { added: 0, open: 0 };
+    if (!opts.auto) showSheet(`<h2>${list.length === 1 ? 'Datei wird' : list.length + ' Dateien werden'} gelesen …</h2><p class="muted small">${esc(list.map((f) => f.name).join(', '))}</p>`);
     const results = [], trades = [];
     let known = 0;
     for (const f of list) {
@@ -90,6 +90,7 @@
         results.push({ kind: 'error', fileName: f.name, hash, error: e.message || String(e) });
       }
     }
+    if (opts.auto) return autoAccept(trades, results);
     state.pending = (trades.length ? [{ kind: 'trades', items: trades.sort((a, b) => (a.date < b.date ? 1 : -1)) }] : []).concat(results);
     state.knownCount = known;
     if (!state.pending.length) {
@@ -98,6 +99,26 @@
       return;
     }
     renderPending();
+  }
+
+  // Automatisch aus OneDrive: Eindeutiges sofort übernehmen, nur Unklares nachfragen
+  function autoAccept(trades, results) {
+    let added = 0;
+    const okTrades = trades.filter((t) => t.checks.every((c) => c.ok));
+    if (okTrades.length) { addTrades(okTrades); added += okTrades.length; }
+    const open = trades.filter((t) => !okTrades.includes(t));
+    const rest = [];
+    for (const r of results) {
+      if (r.kind === 'snapshot' && r.checks.every((c) => c.ok) && (!r.needsDepot || r.guess)) {
+        if (r.needsDepot) assignSlot(r, r.guess);
+        storeSnapshot(r); added++;
+      } else if (r.kind === 'unknown') rememberFile(r.hash, r.fileName, 'unknown'); // Kontoauszüge, Dividenden …: still überspringen
+      else if (r.kind !== 'error') rest.push(r);
+    }
+    save();
+    state.pending = (open.length ? [{ kind: 'trades', items: open }] : []).concat(rest);
+    if (state.pending.length) renderPending(); else render();
+    return { added, open: state.pending.length, failed: results.filter((r) => r.kind === 'error').map((r) => r.fileName) };
   }
 
   // MoneyMoney-Export: Bank steht nicht in der Datei. Zuordnung über frühere Wahl (Dateiname ohne Datum) oder gleiche ISINs.
@@ -197,24 +218,30 @@
       assignSlot(r, id);
     }
     state.pending.shift();
-    const { checks, warnings, kind, stem, ...snap } = r;
+    storeSnapshot(r);
+    save();
+    renderPending();
+  }
+  function storeSnapshot(r) {
+    const { checks, warnings, kind, stem, guess, needsDepot, ...snap } = r;
     snap.id = snap.depotId + '@' + snap.date;
     snap.importedAt = new Date().toISOString();
     rememberFile(r.hash, r.fileName, 'snapshot');
     // echte Daten ersetzen die Beispieldaten
     state.data.snapshots = state.data.snapshots.filter((s) => s.id !== snap.id && !s.demo).concat([snap]);
     state.data.trades = state.data.trades.filter((t) => !t.demo);
-    save();
-    renderPending();
   }
   function acceptTrades() {
     const r = state.pending.shift();
-    const ids = new Set(r.items.map((t) => t.id));
-    const add = r.items.map(({ checks, warnings, kind, ...t }) => { rememberFile(t.hash, t.fileName, 'trade'); return t; });
-    state.data.trades = state.data.trades.filter((t) => !ids.has(t.id) && !t.demo).concat(add);
-    state.data.snapshots = state.data.snapshots.filter((s) => !s.demo);
+    addTrades(r.items);
     save();
     renderPending();
+  }
+  function addTrades(items) {
+    const ids = new Set(items.map((t) => t.id));
+    const add = items.map(({ checks, warnings, kind, ...t }) => { rememberFile(t.hash, t.fileName, 'trade'); return t; });
+    state.data.trades = state.data.trades.filter((t) => !ids.has(t.id) && !t.demo).concat(add);
+    state.data.snapshots = state.data.snapshots.filter((s) => !s.demo);
   }
   // Verworfen oder nicht erkannt: merken, damit "alle auswählen" nicht jedes Mal nachfragt
   function skipPending() {
@@ -500,6 +527,7 @@
         </div>
         <p class="muted small" style="margin-top:10px">„Beispiel ansehen“ zeigt erfundene Zahlen, damit du alles ausprobieren kannst. Sie verschwinden, sobald du ein echtes PDF einliest.</p>
         ${m.looseTrades.length ? `<div class="note">${m.looseTrades.length} ${m.looseTrades.length === 1 ? 'Abrechnung' : 'Abrechnungen'} eingelesen – siehe Reiter HypoVereinsbank. Für den Depotwert fehlt noch eine Depotübersicht.</div>` : ''}
+        ${C && C.configured() && !C.connected() ? '<p style="margin-top:14px"><button class="soft" data-act="cloudlogin">Mit OneDrive verbinden</button><br><span class="muted small">Dann liest EasyDepot neue Dateien aus OneDrive beim Öffnen selbst ein.</span></p>' : ''}
         <p style="margin-top:18px"><button class="ghost" data-act="howto">So kommen die PDFs vom Handy in die App ›</button></p>
       </div>
       ${privacyNote()}`;
@@ -509,6 +537,7 @@
     return `<header class="top">
       ${back ? '<button class="ghost back" data-act="home">‹ Übersicht</button>' : '<div class="brand"><img src="icon.svg" alt=""><b>Easy<span>Depot</span></b></div>'}
       <button data-act="pick">PDFs einlesen</button></header>
+      ${cloudLine()}
       ${state.data.snapshots.some((s) => s.demo) ? `<div class="note demo-bar"><span><b>Beispieldaten</b> – erfundene Zahlen zum Ausprobieren.</span><button class="ghost" data-act="undemo">Beispiel entfernen</button></div>` : ''}
       ${storageOk ? '' : '<div class="note" style="margin-bottom:12px">Dieser Browser erlaubt kein dauerhaftes Speichern. Die Daten gehen beim Schließen verloren – bitte „Sicherung speichern“ nutzen.</div>'}`;
   }
@@ -698,6 +727,7 @@
           <button class="danger" data-act="deltrades">Abrechnungen löschen</button>
         </div>
       </section>
+      ${cloudSection()}
       <section class="card section">
         <h2>Sicherung</h2>
         <p class="muted small">Die Daten liegen nur in diesem Browser auf diesem Gerät. Eine Sicherung ist eine kleine Datei, die du z. B. in iCloud ablegen und auf einem anderen Gerät wieder laden kannst.</p>
@@ -800,6 +830,63 @@
     return `<footer class="tools"><button class="ghost" data-act="howto">So kommen die PDFs in die App</button><button class="ghost" data-act="manage">Stände & Sicherung</button></footer>`;
   }
 
+  // ---------- OneDrive: beim Öffnen nach neuen Dateien schauen ----------
+  const C = window.EasyCloud;
+  const cloudCfg = () => (state.data.cloud = state.data.cloud || { folder: 'EasyDepot', seen: {} });
+  let syncing = false;
+  async function syncCloud(manual) {
+    if (!C || !C.connected() || syncing || state.pending.length) return;
+    const cfg = cloudCfg();
+    syncing = true; state.cloudMsg = 'OneDrive wird geprüft …'; renderCloudLine();
+    try {
+      const items = (await C.listFolder(cfg.folder)).filter((it) => cfg.seen[it.id] !== it.modified && it.size < 30e6);
+      const files = [];
+      for (const it of items) files.push(await C.download(it));
+      const res = files.length ? await handleFiles(files, { auto: true }) : { added: 0, open: 0 };
+      items.forEach((it) => { if (!(res.failed || []).includes(it.name)) cfg.seen[it.id] = it.modified; });
+      cfg.lastSync = new Date().toISOString();
+      save();
+      state.cloudMsg = res.added ? `OneDrive: ${res.added === 1 ? '1 neue Datei' : res.added + ' neue Dateien'} eingelesen` : manual ? 'OneDrive: nichts Neues' : '';
+      if (res.added) toast(state.cloudMsg);
+    } catch (e) {
+      if (e.code === 'login' || C.needsLogin()) {
+        // einmal pro Sitzung still neu anmelden (meist ohne Eingabe, Microsoft kennt das Gerät)
+        if (!sessionStorage.getItem('easydepot.silent')) { sessionStorage.setItem('easydepot.silent', '1'); syncing = false; C.login(true); return; }
+        state.cloudMsg = 'OneDrive: bitte kurz neu anmelden';
+      } else state.cloudMsg = 'OneDrive: ' + (e.message || e);
+    }
+    syncing = false;
+    if (!state.pending.length) render();
+  }
+  function cloudLine() {
+    if (!C || !C.configured() || !C.connected()) return '';
+    const cfg = cloudCfg();
+    const relogin = C.needsLogin();
+    const msg = state.cloudMsg || (cfg.lastSync ? `OneDrive geprüft ${new Date(cfg.lastSync).toLocaleString('de-DE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}` : 'OneDrive verbunden');
+    return `<div class="cloud-line${relogin ? ' warn' : ''}" id="cloudline"><span>☁︎ ${esc(msg)}</span>${relogin ? '<button class="ghost" data-act="cloudlogin">Neu anmelden</button>' : '<button class="ghost" data-act="cloudsync">Jetzt prüfen</button>'}</div>`;
+  }
+  function renderCloudLine() { const el = document.getElementById('cloudline'); if (el) el.outerHTML = cloudLine(); }
+  function cloudSection() {
+    if (!C) return '';
+    const cfg = cloudCfg();
+    if (!C.configured()) return `<section class="card section"><h2>OneDrive</h2><p class="muted small">Automatisches Einlesen aus OneDrive ist noch nicht eingerichtet.</p></section>`;
+    return `<section class="card section">
+      <h2>OneDrive</h2>
+      ${C.connected()
+        ? `<p class="muted small">Verbunden${C.account() ? ' als ' + esc(C.account()) : ''}. Beim Öffnen liest EasyDepot neue Dateien aus dem Ordner <b>${esc(cfg.folder)}</b> (nur lesen, es wird nichts hochgeladen).${cfg.lastSync ? ' Zuletzt geprüft: ' + new Date(cfg.lastSync).toLocaleString('de-DE') + '.' : ''}</p>
+          <div class="actions" style="justify-content:flex-start"><button class="soft" data-act="cloudsync">Jetzt prüfen</button><button class="soft" data-act="cloudfolder">Ordner ändern</button><button class="danger" data-act="cloudlogout">Trennen</button></div>`
+        : `<p class="muted small">Einmal anmelden: Danach schaut EasyDepot bei jedem Öffnen im OneDrive-Ordner <b>${esc(cfg.folder)}</b> nach neuen PDFs und Exporten und liest sie selbst ein. EasyDepot darf dort nur lesen.</p>
+          <div class="actions" style="justify-content:flex-start"><button data-act="cloudlogin">Mit OneDrive verbinden</button><button class="soft" data-act="cloudfolder">Ordner ändern</button></div>`}
+    </section>`;
+  }
+  let toastT = null;
+  function toast(msg) {
+    let el = document.getElementById('toast');
+    if (!el) { el = document.createElement('div'); el.id = 'toast'; el.className = 'toast'; document.body.appendChild(el); }
+    el.textContent = msg; el.classList.add('on');
+    clearTimeout(toastT); toastT = setTimeout(() => el.classList.remove('on'), 4000);
+  }
+
   // ---------- Aktionen ----------
   document.addEventListener('click', (e) => {
     const b = e.target.closest('[data-act]');
@@ -840,6 +927,14 @@
         break;
       }
       case 'restore': document.getElementById('restore').click(); break;
+      case 'cloudlogin': sessionStorage.removeItem('easydepot.silent'); C.login(false); break;
+      case 'cloudsync': syncCloud(true); break;
+      case 'cloudlogout': if (confirm('OneDrive trennen? Die eingelesenen Stände bleiben erhalten.')) { C.logout(); state.cloudMsg = ''; render(); } break;
+      case 'cloudfolder': {
+        const f = prompt('Name des Ordners in OneDrive (Unterordner mit /):', cloudCfg().folder);
+        if (f && f.trim()) { cloudCfg().folder = f.trim().replace(/^\/+|\/+$/g, ''); cloudCfg().seen = {}; save(); render(); }
+        break;
+      }
       case 'wipe':
         if (confirm('Wirklich alle Stände löschen? Das lässt sich nicht rückgängig machen.')) { state.data = emptyData(); save(); state.view = { name: 'home' }; render(); }
         break;
@@ -874,4 +969,18 @@
   });
 
   render();
+  (async () => {
+    if (!C) return;
+    const back = await C.handleRedirect();
+    if (back && !back.ok && !back.silent) alert('OneDrive-Anmeldung hat nicht geklappt: ' + back.error);
+    if (back && back.ok && !back.silent) { state.view = { name: 'home' }; toast('OneDrive verbunden'); }
+    render();
+    syncCloud(false);
+  })();
+  let hiddenAt = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) hiddenAt = Date.now();
+    else if (hiddenAt && Date.now() - hiddenAt > 5 * 60e3) syncCloud(false);
+  });
+  window.EasyApp = { syncCloud };
 })();

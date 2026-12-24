@@ -175,6 +175,11 @@ footer.tools button { font-size: 15px; }
 .chg-link { display: flex; width: 100%; gap: 12px; align-items: baseline; background: none; color: var(--ink); border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 10px 2px; text-align: left; font-weight: 400; font-size: 15px; min-height: 0; }
 .chg-link:last-child { border-bottom: 0; }
 .chg-link span:nth-child(2) { flex: 1; color: var(--muted); }
+.cloud-line { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); margin: -4px 2px 10px; }
+.cloud-line button { font-size: 13px; padding: 2px 8px; min-height: 0; }
+.cloud-line.warn { color: var(--warn); }
+.toast { position: fixed; left: 50%; bottom: 24px; transform: translate(-50%, 40px); background: #1f2a37; color: #fff; padding: 10px 16px; border-radius: 12px; font-size: 14px; opacity: 0; transition: .25s; pointer-events: none; z-index: 50; max-width: 90vw; }
+.toast.on { opacity: 1; transform: translate(-50%, 0); }
 .note.due { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
 .note.due button { font-size: 14px; padding: 4px 10px; min-height: 0; }
 .howto-steps ol { padding-left: 20px; margin: 4px 0 10px; }
@@ -209,6 +214,7 @@ footer.tools button { font-size: 15px; }
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="parser.js"></script>
 <script src="engine.js"></script>
+<script src="onedrive.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
