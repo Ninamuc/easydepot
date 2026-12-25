@@ -27,7 +27,7 @@
       client_id: CLIENT_ID, response_type: 'code', redirect_uri: redirectUri(), scope: SCOPE,
       code_challenge: challenge, code_challenge_method: 'S256', state: st, response_mode: 'query',
     });
-    if (silent) q.set('prompt', 'none');
+    q.set('prompt', silent ? 'none' : 'select_account'); // beim Verbinden immer die Kontoauswahl zeigen
     if (silent && tok.account) q.set('login_hint', tok.account);
     location.assign(`${AUTHORITY}/authorize?${q}`);
   }
