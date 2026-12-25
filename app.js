@@ -622,7 +622,7 @@
             </button>` : `
             <button class="card depot" data-act="depot" data-v="${esc(d.id)}">
               <div><div class="name">${esc(s.label)}</div><div class="sub">${esc(d.custodian || '')}${d.depotNr ? ' · ' + esc(d.depotNr) : ''}</div></div>
-              <div><div class="val">${fmtEur(d.value)}</div><div class="chg">${d.change30 ? pill(d.change30.pct) + ' <span class="sub">30 Tage</span>' : d.changeStart ? pill(d.changeStart.pct) : '<span class="pill neutral">1. Stand</span>'}</div></div>
+              <div><div class="val">${fmtEur(d.value)}</div><div class="chg">${d.sinceBuy ? pill(d.sinceBuy.pct) + ' <span class="sub">seit Kauf</span>' : d.change30 || d.changeStart ? ((c) => pill(c.pct) + ` <span class="sub">seit ${fmtDateShort(c.since)}</span>`)(d.change30 || d.changeStart) : '<span class="pill neutral">1. Stand</span>'}</div></div>
               <div class="sub">Stand ${fmtDate(d.latest.date)}${daysAgo(d.latest.date) > 1 ? ` (vor ${daysAgo(d.latest.date)} Tagen)` : ''} · ${d.latest.positions.length} Positionen</div>
               <div class="sub" style="text-align:right">${fmtNum((d.value / m.value) * 100, 0)} % vom Gesamt</div>
               <div class="share"><i style="width:${(d.value / m.value) * 100}%"></i></div>
@@ -636,10 +636,13 @@
   function renderDepot(m, d) {
     const rows = E.positionRows(d);
     const hasChange = !!d.prevSnap;
+    // Kennt die Bank die Kaufkurse (ING), steht wie in deren App der Gewinn seit Kauf vorn
+    const byCost = !!d.sinceBuy;
+    const main = (r) => (byCost && r.buyPrice ? r.price / r.buyPrice - 1 : r.changePct ?? r.lastBuy?.pct);
     const sorters = {
       value: (a, b) => b.value - a.value,
-      up: (a, b) => (b.changePct ?? b.lastBuy?.pct ?? -9) - (a.changePct ?? a.lastBuy?.pct ?? -9),
-      down: (a, b) => (a.changePct ?? a.lastBuy?.pct ?? 9) - (b.changePct ?? b.lastBuy?.pct ?? 9),
+      up: (a, b) => (main(b) ?? -9) - (main(a) ?? -9),
+      down: (a, b) => (main(a) ?? 9) - (main(b) ?? 9),
     };
     rows.sort(sorters[state.sort] || sorters.value);
     const alloc = E.allocation(d.latest);
@@ -707,7 +710,7 @@
         </div>
         ${!hasChange ? `<p class="muted small" style="margin:4px 0 8px">Erster Stand: Die Veränderung pro Position erscheint ab dem nächsten PDF.${anyBuy ? ' Bei kürzlich gekauften Positionen siehst du schon jetzt, wie sie sich seit dem Kauf entwickelt haben.' : ''}</p>` : ''}
         <table>
-          <thead><tr><th>Wertpapier</th><th class="hide-sm">Stück</th><th class="hide-sm">Kurs</th><th>Wert</th><th class="hide-sm">Anteil</th><th>${hasChange ? 'Seit ' + fmtDateShort(d.prevSnap.date) : 'Seit Kauf'}</th></tr></thead>
+          <thead><tr><th>Wertpapier</th><th class="hide-sm">Stück</th><th class="hide-sm">Kurs</th><th>Wert</th><th class="hide-sm">Anteil</th><th>${hasChange && !byCost ? 'Seit ' + fmtDateShort(d.prevSnap.date) : 'Seit Kauf'}</th></tr></thead>
           <tbody>${rows.map((r) => `
             <tr>
               <td><div class="nm">${esc(r.name)}</div><div class="meta">${esc(r.isin || '')}${r.category ? ' · ' + esc(r.category) : ''}</div></td>
@@ -715,7 +718,9 @@
               <td class="hide-sm">${fmtNum(r.price)} ${esc(r.priceCcy === 'EUR' ? '€' : r.priceCcy)}</td>
               <td>${fmtEur(r.value)}</td>
               <td class="hide-sm">${fmtNum(r.weight, 1)} %</td>
-              <td>${hasChange
+              <td>${byCost && r.buyPrice
+                ? pill(main(r)) + (r.isNew ? '<div class="meta"><span class="pill new">neu</span></div>' : r.changePct != null ? `<div class="meta">seit ${fmtDateShort(d.prevSnap.date)} ${fmtPct(r.changePct, 1)}</div>` : '')
+                : hasChange
                 ? (r.isNew ? '<span class="pill new">neu</span>' : pill(r.changePct)) + (r.lastBuy ? `<div class="meta">seit Kauf ${fmtPct(r.lastBuy.pct, 1)}</div>` : '')
                 : (r.lastBuy ? `${pill(r.lastBuy.pct)}<div class="meta">${r.lastBuy.date ? `Kauf ${fmtDateShort(r.lastBuy.date)} zu` : 'Einstand'} ${fmtPrice(r.lastBuy.price)} €</div>` : '<span class="muted">–</span>')}</td>
             </tr>`).join('')}</tbody>
