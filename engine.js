@@ -156,7 +156,9 @@
       const series = depotSeries(snaps);
       const sorted = [...snaps].sort(byDate);
       const latest = sorted[sorted.length - 1];
-      const prevSnap = sorted[sorted.length - 2] || null;
+      const newest = sorted[sorted.length - 1], older = sorted.slice(0, -1);
+      // Stände kommen evtl. täglich: Vergleich mit dem letzten Stand, der mindestens 7 Tage alt ist (sonst dem ältesten)
+      const prevSnap = older.filter((s) => new Date(newest.date) - new Date(s.date) >= 7 * 864e5).pop() || older[0] || null;
       const last = series[series.length - 1];
       const d = {
         id,

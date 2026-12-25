@@ -93,7 +93,7 @@
       if (!r.ok) throw new Error('OneDrive antwortet nicht (' + r.status + ')');
       const j = await r.json();
       for (const it of j.value || []) {
-        if (it.file && /\.(pdf|csv)$/i.test(it.name)) out.push({ id: it.id, name: it.name, size: it.size, modified: it.lastModifiedDateTime, url: it['@microsoft.graph.downloadUrl'] });
+        if (it.file && /\.(pdf|csv|plist)$/i.test(it.name)) out.push({ id: it.id, name: it.name, size: it.size, modified: it.lastModifiedDateTime, url: it['@microsoft.graph.downloadUrl'] });
       }
       url = j['@odata.nextLink'] ? j['@odata.nextLink'].replace(GRAPH, '') : null;
     }
@@ -104,7 +104,7 @@
     const r = item.url ? await fetch(item.url) : await graph(`/me/drive/items/${item.id}/content`);
     if (!r.ok) throw new Error('Download fehlgeschlagen: ' + item.name);
     const blob = await r.blob();
-    return new File([blob], item.name, { type: /\.csv$/i.test(item.name) ? 'text/csv' : 'application/pdf' });
+    return new File([blob], item.name, { type: /\.csv$/i.test(item.name) ? 'text/csv' : /\.plist$/i.test(item.name) ? 'text/xml' : 'application/pdf' });
   }
 
   function logout() { tok = {}; store(tok); }

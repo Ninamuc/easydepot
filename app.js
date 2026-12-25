@@ -64,7 +64,7 @@
 
   // Mehrere PDFs auf einmal: bekannte werden übersprungen, Abrechnungen gesammelt bestätigt
   async function handleFiles(files, opts = {}) {
-    const list = [...files].filter((f) => /\.(pdf|csv)$/i.test(f.name) || f.type === 'application/pdf' || f.type === 'text/csv');
+    const list = [...files].filter((f) => /\.(pdf|csv|plist)$/i.test(f.name) || f.type === 'application/pdf' || f.type === 'text/csv');
     if (!list.length) return { added: 0, open: 0 };
     if (!opts.auto) showSheet(`<h2>${list.length === 1 ? 'Datei wird' : list.length + ' Dateien werden'} gelesen …</h2><p class="muted small">${esc(list.map((f) => f.name).join(', '))}</p>`);
     const results = [], trades = [];
@@ -76,10 +76,17 @@
         hash = await fileHash(buf);
         if (alreadyRead(hash)) { known++; continue; }
         let r;
+        if (/\.plist$/i.test(f.name)) {
+          const text = new TextDecoder('utf-8').decode(buf);
+          const list = P.isMoneyMoneyPlist(text) ? P.parseMoneyMoneyPlist(text) : [];
+          if (!list.length) throw new Error('In dieser MoneyMoney-Datei steht kein Depot.');
+          list.forEach((x) => { x.fileName = f.name; x.hash = hash; results.push(x); });
+          continue;
+        }
         if (/\.csv$/i.test(f.name) || f.type === 'text/csv') {
           const text = new TextDecoder('utf-8').decode(buf);
           r = P.isMoneyMoneyCsv(text) ? P.parseMoneyMoneyCsv(text) : { kind: 'error', error: 'Diese CSV-Datei kenne ich nicht. EasyDepot liest den Depot-Export aus MoneyMoney.' };
-          if (r.needsDepot) { r.stem = csvStem(f.name); r.guess = guessSlot(r); }
+          if (r.needsDepot) r.stem = csvStem(f.name);
         } else {
           const input = await pdfLines(buf);
           r = input.lines.length > 20 ? P.parse(input) : { kind: 'error', error: 'Im PDF ist kein lesbarer Text, nur Bilder. Bitte beim Drucken „Als PDF sichern“ verwenden, nicht PDF24 oder Microsoft Print to PDF.' };
@@ -90,17 +97,25 @@
         results.push({ kind: 'error', fileName: f.name, hash, error: e.message || String(e) });
       }
     }
+    results.sort((a, b) => (a.needsDepot ? 1 : 0) - (b.needsDepot ? 1 : 0) || ((a.date || '') < (b.date || '') ? -1 : 1)); // PDFs zuerst: daran erkennt die App das Depot
+    state.auto = !!opts.auto;
     if (opts.auto) return autoAccept(trades, results);
     state.pending = (trades.length ? [{ kind: 'trades', items: trades.sort((a, b) => (a.date < b.date ? 1 : -1)) }] : []).concat(results);
     state.knownCount = known;
     if (!state.pending.length) {
-      showSheet(`<h2>Nichts Neues</h2><p>${known === 1 ? 'Dieses PDF ist' : `Alle ${known} PDFs sind`} schon eingelesen.</p>
+      showSheet(`<h2>Nichts Neues</h2><p>${known === 1 ? 'Diese Datei ist' : `Alle ${known} Dateien sind`} schon eingelesen.</p>
         <div class="actions"><button data-act="close">OK</button></div>`);
       return;
     }
     renderPending();
   }
 
+  function storeIfClear(r) {
+    if (r.kind !== 'snapshot' || !r.checks.every((c) => c.ok)) return false;
+    if (r.needsDepot) { const id = guessSlot(r); if (!id) return false; assignSlot(r, id); }
+    storeSnapshot(r);
+    return true;
+  }
   // Automatisch aus OneDrive: Eindeutiges sofort übernehmen, nur Unklares nachfragen
   function autoAccept(trades, results) {
     let added = 0;
@@ -109,10 +124,7 @@
     const open = trades.filter((t) => !okTrades.includes(t));
     const rest = [];
     for (const r of results) {
-      if (r.kind === 'snapshot' && r.checks.every((c) => c.ok) && (!r.needsDepot || r.guess)) {
-        if (r.needsDepot) assignSlot(r, r.guess);
-        storeSnapshot(r); added++;
-      } else if (r.kind === 'unknown') rememberFile(r.hash, r.fileName, 'unknown'); // Kontoauszüge, Dividenden …: still überspringen
+      if (storeIfClear(r)) added++; else if (r.kind === 'unknown') rememberFile(r.hash, r.fileName, 'unknown'); // Kontoauszüge, Dividenden …: still überspringen
       else if (r.kind !== 'error') rest.push(r);
     }
     save();
@@ -171,7 +183,7 @@
       }).join('');
       showSheet(`<h2>${r.items.length === 1 ? '1 Abrechnung' : r.items.length + ' Abrechnungen'} erkannt</h2>
         ${knownNote}
-        <p class="muted small">Einzelne Käufe und Verkäufe. Sie erscheinen beim Depot unter „Seit dem letzten Stand“ und „Letzte Bewegungen“.</p>
+        <p class="muted small">Einzelne Käufe und Verkäufe. Sie erscheinen beim Depot unter „Das hat sich geändert“ und „Letzte Bewegungen“.</p>
         <div class="section">${rows}</div>
         <div class="actions">${more}<button class="ghost" data-act="skip">Verwerfen</button><button data-act="accepttrades">Übernehmen</button></div>`);
       return;
@@ -182,6 +194,7 @@
         <div class="actions">${more}<button data-act="skip">OK</button></div>`);
       return;
     }
+    if (r.needsDepot) r.guess = guessSlot(r);
     const allOk = r.checks.every((c) => c.ok);
     const depotPick = r.needsDepot ? `<tr><td>Depot</td><td><select id="slotpick">${r.guess ? '' : '<option value="">bitte wählen</option>'}${[['ing', 'ING'], ['hvb', 'HypoVereinsbank'], ['mywealth', 'myWealth']].map(([id, l]) => `<option value="${id}"${r.guess === id ? ' selected' : ''}>${l}</option>`).join('')}</select><div class="meta">aus MoneyMoney${r.guess ? ', erkannt' : ' – zu welchem Depot gehört die Datei?'}</div></td></tr>` : '';
     const exists = state.data.snapshots.some((s) => s.depotId === r.depotId && s.date === r.date);
@@ -219,6 +232,8 @@
     }
     state.pending.shift();
     storeSnapshot(r);
+    // nach einer Zuordnung sind weitere Dateien desselben Depots eindeutig: nicht noch einmal fragen
+    if (state.auto) state.pending = state.pending.filter((x) => !storeIfClear(x));
     save();
     renderPending();
   }
@@ -230,6 +245,17 @@
     // echte Daten ersetzen die Beispieldaten
     state.data.snapshots = state.data.snapshots.filter((s) => s.id !== snap.id && !s.demo).concat([snap]);
     state.data.trades = state.data.trades.filter((t) => !t.demo);
+    thinOut(snap.depotId);
+  }
+  // Tägliche MoneyMoney-Stände: nach 40 Tagen reicht einer pro Woche, sonst wird der Speicher des Browsers voll
+  function thinOut(depotId) {
+    const old = new Date(Date.now() - 40 * 864e5).toISOString().slice(0, 10);
+    const week = (s) => Math.floor(new Date(s.date) / (7 * 864e5));
+    const mine = state.data.snapshots.filter((s) => s.depotId === depotId && s.source === 'moneymoney' && s.date < old);
+    const keep = new Map();
+    for (const s of mine) { const k = keep.get(week(s)); if (!k || k.date < s.date) keep.set(week(s), s); }
+    const drop = new Set(mine.filter((s) => keep.get(week(s)) !== s).map((s) => s.id));
+    if (drop.size) state.data.snapshots = state.data.snapshots.filter((s) => !drop.has(s.id));
   }
   function acceptTrades() {
     const r = state.pending.shift();
@@ -445,7 +471,7 @@
         ${list.map((p) => `<div class="chg-row"><div class="nm">${esc(p.name)}</div><div class="meta">${detail(p)}</div></div>`).join('')}</div>`;
     const nothing = !c.sold.length && !c.added.length && !c.more.length && !c.less.length;
     return `<section class="card section changes">
-      <h2>Seit dem letzten Stand <span class="muted small">${fmtDate(c.since)} → ${fmtDate(c.until)}</span></h2>
+      <h2>Das hat sich geändert <span class="muted small">${fmtDate(c.since)} → ${fmtDate(c.until)}</span></h2>
       ${flowText(c.flow) ? `<div class="flow"><b>${flowText(c.flow).replace(/^./, (x) => x.toUpperCase())}</b> – steckt im Vermögen, zählt aber nicht als Gewinn.</div>` : ''}
       ${nothing ? '<p class="muted">Keine Käufe oder Verkäufe.</p>' : ''}
       ${group('Verkauft', c.sold, 'down', (p) => p.trade ? `${tradeQty(p.trade)} zu ${tradePrice(p.trade)} am ${fmtDateShort(p.trade.date)}` : `zuletzt ${posVal(p)} wert`)}
@@ -465,20 +491,20 @@
 
   // Anleitung: wie die PDFs vom Handy in die App kommen
   function showHowto() {
-    showSheet(`<h2>So kommen die PDFs in die App</h2>
+    showSheet(`<h2>So kommen die Daten in die App</h2>
       <div class="howto-steps">
         <p><b>Einmal einrichten</b></p>
         <ol>
-          <li>In der App <b>Dateien</b> unter iCloud Drive einen Ordner <b>EasyDepot</b> anlegen.</li>
+          <li>Oben auf <b>Mit OneDrive verbinden</b> tippen und bei Microsoft anmelden.</li>
           <li><b>Nur falls EasyDepot noch nicht als Symbol auf dem Home-Bildschirm liegt:</b> die Seite im Browser öffnen → Teilen-Symbol tippen (Quadrat mit Pfeil nach oben; bei neueren iPhones erst unten rechts auf <b>•••</b>) → <b>Zum Home-Bildschirm</b>. Danach EasyDepot immer über dieses Symbol öffnen, dort bleiben die Daten gespeichert.</li>
         </ol>
         <p><b>Aktualisierung der Daten</b></p>
         <ol>
-          <li><b>HypoApp und ING-App:</b> die Depotübersicht und neue Abrechnungen öffnen → <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
-          <li><b>myWealth:</b> im Browser die Seite <b>Anlageziel</b> öffnen, ganz nach unten scrollen → <b>Teilen → Drucken</b> → oben <b>Teilen → In Dateien sichern → EasyDepot</b>.</li>
-          <li>Hier auf <b>PDFs einlesen</b> tippen, den Ordner EasyDepot öffnen, <b>Auswählen → alle markieren → Öffnen</b>.</li>
+          <li><b>ING und HypoVereinsbank:</b> MoneyMoney auf dem Mac legt die Depots in den OneDrive-Ordner <b>EasyDepot</b>.</li>
+          <li><b>myWealth:</b> am Computer die Seite <b>Anlageziel</b> öffnen, ganz nach unten scrollen, drucken → <b>Als PDF sichern</b> → in denselben Ordner legen.</li>
+          <li>EasyDepot öffnen: Neue Dateien liest die App selbst ein. Mit <b>Jetzt prüfen</b> schaut sie sofort nach.</li>
         </ol>
-        <p class="muted small">Die App merkt sich, welche PDFs sie schon kennt. Einfach jedes Mal alle auswählen – nur neue werden gelesen. Der Ordner darf voll bleiben.</p>
+        <p class="muted small">Ohne OneDrive: auf <b>Dateien einlesen</b> tippen und die Dateien auswählen. Schon gelesene überspringt die App.</p>
       </div>
       <div class="actions"><button data-act="close">Verstanden</button></div>`);
   }
@@ -522,13 +548,13 @@
         <h1>Alle Depots auf einen Blick</h1>
         <p>Lies die PDFs deiner Banken ein. EasyDepot rechnet aus, wie sich das Vermögen entwickelt – Käufe und Einzahlungen zählen dabei nicht als Gewinn.</p>
         <div class="actions" style="justify-content:center">
-          <button data-act="pick">PDFs einlesen</button>
+          <button data-act="pick">Dateien einlesen</button>
           <button class="soft" data-act="demo">Beispiel ansehen</button>
         </div>
         <p class="muted small" style="margin-top:10px">„Beispiel ansehen“ zeigt erfundene Zahlen, damit du alles ausprobieren kannst. Sie verschwinden, sobald du ein echtes PDF einliest.</p>
         ${m.looseTrades.length ? `<div class="note">${m.looseTrades.length} ${m.looseTrades.length === 1 ? 'Abrechnung' : 'Abrechnungen'} eingelesen – siehe Reiter HypoVereinsbank. Für den Depotwert fehlt noch eine Depotübersicht.</div>` : ''}
         ${C && C.configured() && !C.connected() ? '<p style="margin-top:14px"><button class="soft" data-act="cloudlogin">Mit OneDrive verbinden</button><br><span class="muted small">Dann liest EasyDepot neue Dateien aus OneDrive beim Öffnen selbst ein.</span></p>' : ''}
-        <p style="margin-top:18px"><button class="ghost" data-act="howto">So kommen die PDFs vom Handy in die App ›</button></p>
+        <p style="margin-top:18px"><button class="ghost" data-act="howto">So kommen die Daten in die App ›</button></p>
       </div>
       ${privacyNote()}`;
   }
@@ -536,7 +562,7 @@
   function topBar(back) {
     return `<header class="top">
       ${back ? '<button class="ghost back" data-act="home">‹ Übersicht</button>' : '<div class="brand"><img src="icon.svg" alt=""><b>Easy<span>Depot</span></b></div>'}
-      <button data-act="pick">PDFs einlesen</button></header>
+      <button data-act="pick">Dateien einlesen</button></header>
       ${cloudLine()}
       ${state.data.snapshots.some((s) => s.demo) ? `<div class="note demo-bar"><span><b>Beispieldaten</b> – erfundene Zahlen zum Ausprobieren.</span><button class="ghost" data-act="undemo">Beispiel entfernen</button></div>` : ''}
       ${storageOk ? '' : '<div class="note" style="margin-bottom:12px">Dieser Browser erlaubt kein dauerhaftes Speichern. Die Daten gehen beim Schließen verloren – bitte „Sicherung speichern“ nutzen.</div>'}`;
@@ -564,7 +590,7 @@
       </section>
 
       ${m.depots.some((d) => changeSummary(d.changes)) ? `<section class="card section">
-        <h2>Seit dem letzten Stand</h2>
+        <h2>Das hat sich geändert</h2>
         ${m.depots.filter((d) => changeSummary(d.changes)).map((d) => `
           <button class="chg-link" data-act="depot" data-v="${esc(d.id)}"><b>${esc(slotLabel(m, d))}</b><span>${esc(changeSummary(d.changes))}</span><span class="muted">›</span></button>`).join('')}
       </section>` : ''}
@@ -675,7 +701,7 @@
         </div>
         ${!hasChange ? `<p class="muted small" style="margin:4px 0 8px">Erster Stand: Die Veränderung pro Position erscheint ab dem nächsten PDF.${anyBuy ? ' Bei kürzlich gekauften Positionen siehst du schon jetzt, wie sie sich seit dem Kauf entwickelt haben.' : ''}</p>` : ''}
         <table>
-          <thead><tr><th>Wertpapier</th><th class="hide-sm">Stück</th><th class="hide-sm">Kurs</th><th>Wert</th><th class="hide-sm">Anteil</th><th>${hasChange ? 'Seit letztem Stand' : 'Seit Kauf'}</th></tr></thead>
+          <thead><tr><th>Wertpapier</th><th class="hide-sm">Stück</th><th class="hide-sm">Kurs</th><th>Wert</th><th class="hide-sm">Anteil</th><th>${hasChange ? 'Seit ' + fmtDateShort(d.prevSnap.date) : 'Seit Kauf'}</th></tr></thead>
           <tbody>${rows.map((r) => `
             <tr>
               <td><div class="nm">${esc(r.name)}</div><div class="meta">${esc(r.isin || '')}${r.category ? ' · ' + esc(r.category) : ''}</div></td>
@@ -745,7 +771,7 @@
       <button class="${state.chartMode === 'perf' ? 'on' : ''}" data-act="mode" data-v="perf">Wertentwicklung %</button></div>`;
   }
   function chartNote(series, approx) {
-    if (series.length < 2) return '<div class="chart-note">Ab dem zweiten Stand entsteht hier eine Kurve. Dafür später einfach neue PDFs einlesen.</div>';
+    if (series.length < 2) return '<div class="chart-note">Ab dem zweiten Stand entsteht hier eine Kurve. Er kommt mit den nächsten Daten.</div>';
     const what = state.chartMode === 'value'
       ? 'Vermögen in Euro, inklusive Ein- und Auszahlungen.'
       : 'Nur die Wertentwicklung: Käufe und Umschichtungen zählen hier nicht als Gewinn.';
@@ -777,7 +803,7 @@
     const due = (only ? [only] : m.depots).filter((d) => !d.latest.demo && daysAgo(d.latest.date) > DUE_DAYS);
     if (!due.length) return '';
     return `<div class="note due"><span>Zahlen nicht mehr ganz aktuell: ${due.map((d) => `${esc(slotLabel(m, d))} (Stand vor ${daysAgo(d.latest.date)} Tagen)`).join(', ')}</span>
-      <button class="ghost" data-act="pick">PDFs einlesen</button></div>`;
+      <button class="ghost" data-act="pick">Dateien einlesen</button></div>`;
   }
 
   // Wechsel zwischen "Alle Depots" und den einzelnen Depots – immer sichtbar
@@ -827,7 +853,7 @@
   }
 
   function footerTools() {
-    return `<footer class="tools"><button class="ghost" data-act="howto">So kommen die PDFs in die App</button><button class="ghost" data-act="manage">Stände & Sicherung</button></footer>`;
+    return `<footer class="tools"><button class="ghost" data-act="howto">So kommen die Daten in die App</button><button class="ghost" data-act="manage">Stände & Sicherung</button></footer>`;
   }
 
   // ---------- OneDrive: beim Öffnen nach neuen Dateien schauen ----------
@@ -846,7 +872,7 @@
       items.forEach((it) => { if (!(res.failed || []).includes(it.name)) cfg.seen[it.id] = it.modified; });
       cfg.lastSync = new Date().toISOString();
       save();
-      state.cloudMsg = res.added ? `OneDrive: ${res.added === 1 ? '1 neue Datei' : res.added + ' neue Dateien'} eingelesen` : manual ? 'OneDrive: nichts Neues' : '';
+      state.cloudMsg = res.added ? `OneDrive: ${res.added === 1 ? '1 neuer Stand' : res.added + ' neue Stände'} eingelesen` : manual ? 'OneDrive: nichts Neues' : '';
       if (res.added) toast(state.cloudMsg);
     } catch (e) {
       if (e.code === 'login' || C.needsLogin()) {
@@ -916,7 +942,7 @@
       case 'manage': state.view = { name: 'manage' }; render(); window.scrollTo(0, 0); break;
       case 'sort': state.sort = v; render(); break;
       case 'delsnap':
-        if (confirm('Diesen Stand löschen?')) { const s = state.data.snapshots.find((x) => x.id === v); if (s && s.hash) delete state.data.files[s.hash]; state.data.snapshots = state.data.snapshots.filter((x) => x.id !== v); save(); render(); }
+        if (confirm('Diesen Stand löschen?')) { const s = state.data.snapshots.find((x) => x.id === v); if (s && s.hash) delete state.data.files[s.hash]; if (s && s.source === 'moneymoney') { state.data.csvMap = {}; cloudCfg().seen = {}; } state.data.snapshots = state.data.snapshots.filter((x) => x.id !== v); save(); render(); }
         break;
       case 'backup': {
         const blob = new Blob([JSON.stringify(state.data, null, 1)], { type: 'application/json' });

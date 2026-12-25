@@ -620,28 +620,48 @@
   function parseMoneyMoneyCsv(text) {
     const rows = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim()).map(splitCsv);
     const head = rows.shift().map((h) => h.toLowerCase());
-    const col = (name) => head.indexOf(name);
-    const c = { date: col('handelstag'), name: col('name'), isin: col('isin'), wkn: col('wkn'), qty: col('stückzahl'), unit: col('einheit'),
-      buy: col('kaufkurs'), price: col('kurs'), ccy: col('kurswährung'), value: col('wert') };
     const n = (s) => (s == null || s === '' ? null : deNum(s));
     const toIso = (d) => { const m = String(d).match(/^(\d{2})\.(\d{2})\.(\d{4})$/); return m ? `${m[3]}-${m[2]}-${m[1]}` : null; };
+    return moneyMoneySnapshot(rows.map((r) => {
+      const v = (name) => r[head.indexOf(name)];
+      return { date: toIso(v('handelstag')), isin: v('isin'), wkn: v('wkn'), name: v('name'), qty: n(v('stückzahl')), unit: v('einheit'),
+        price: n(v('kurs')), priceCcy: v('kurswährung'), value: n(v('wert')), buyPrice: n(v('kaufkurs')) };
+    }));
+  }
+  // Automatischer Export per Skript: alle Depots in einer Property-List, je Position nur die Konto-Kennung
+  const isMoneyMoneyPlist = (text) => /<plist/.test(text) && /<key>portfolio<\/key>/.test(text);
+  function parseMoneyMoneyPlist(text) {
+    const unxml = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, c) => String.fromCodePoint(+c)).replace(/&amp;/g, '&');
+    const accounts = new Map();
+    const body = text.slice(text.indexOf('<key>portfolio</key>'));
+    for (const [, dict] of body.matchAll(/<dict>([\s\S]*?)<\/dict>/g)) {
+      const o = {};
+      for (const [, k, v] of dict.matchAll(/<key>([^<]*)<\/key>\s*<\w+>([^<]*)<\/\w+>/g)) o[k] = unxml(v);
+      const n = (k) => (o[k] == null || o[k] === '' ? null : Math.round(parseFloat(o[k]) * 1e6) / 1e6);
+      const row = { date: (o.tradeTimestamp || '').slice(0, 10) || null, isin: o.isin, wkn: o.securityNumber, name: o.name, qty: n('quantity'), unit: o.currencyOfQuantity,
+        price: n('price'), priceCcy: o.currencyOfPrice, value: n('amount'), buyPrice: n('purchasePrice') };
+      if (!accounts.has(o.accountUuid)) accounts.set(o.accountUuid, []);
+      accounts.get(o.accountUuid).push(row);
+    }
+    return [...accounts].map(([uuid, rows]) => ({ ...moneyMoneySnapshot(rows), stem: 'mm:' + uuid }));
+  }
+  function moneyMoneySnapshot(rows) {
     const positions = [];
     let date = null, qtyOk = true;
     for (const r of rows) {
-      if (!r[c.isin]) continue;
-      const qty = n(r[c.qty]), price = n(r[c.price]), value = n(r[c.value]), buyPrice = n(r[c.buy]);
-      const pct = r[c.ccy] === '%';
-      const unitCcy = /^[A-Z]{3}$/.test(r[c.unit] || '') ? r[c.unit] : null;
+      if (!r.isin) continue;
+      const pct = r.priceCcy === '%';
+      const unitCcy = /^[A-Z]{3}$/.test(r.unit || '') ? r.unit : null;
       const nominal = pct || !!unitCcy;
-      const d = toIso(r[c.date]);
-      if (d && (!date || d > date)) date = d;
-      const calc = qty * price / (pct ? 100 : 1);
+      const foreign = !!unitCcy && unitCcy !== 'EUR';
+      if (r.date && (!date || r.date > date)) date = r.date;
+      const calc = r.qty * r.price / (pct ? 100 : 1);
       // Fremdwährungs-Anleihen: Wert schon in Euro umgerechnet, daher nicht nachrechenbar
-      if ((!unitCcy || unitCcy === 'EUR') && !(Math.abs(calc - value) <= Math.max(0.05, value * 0.005))) qtyOk = false;
+      if (!foreign && !(Math.abs(calc - r.value) <= Math.max(0.05, r.value * 0.005))) qtyOk = false;
       positions.push({
-        isin: r[c.isin], wkn: r[c.wkn] || undefined, name: r[c.name], category: nominal ? 'Anleihe' : '',
-        qty, unit: nominal ? (unitCcy || 'EUR') + ' nominal' : 'Stück', price, priceCcy: pct ? '%' : r[c.ccy] || 'EUR', value,
-        buyPrice: buyPrice || undefined, cost: buyPrice && !(unitCcy && unitCcy !== 'EUR') ? Math.round(buyPrice * qty / (pct ? 100 : 1) * 100) / 100 : undefined,
+        isin: r.isin, wkn: r.wkn || undefined, name: r.name, category: nominal ? 'Anleihe' : '',
+        qty: r.qty, unit: nominal ? (unitCcy || 'EUR') + ' nominal' : 'Stück', price: r.price, priceCcy: pct ? '%' : r.priceCcy || 'EUR', value: r.value,
+        buyPrice: r.buyPrice || undefined, cost: r.buyPrice && !foreign ? Math.round(r.buyPrice * r.qty / (pct ? 100 : 1) * 100) / 100 : undefined,
       });
     }
     const total = Math.round(positions.reduce((a, p) => a + p.value, 0) * 100) / 100;
@@ -745,8 +765,8 @@
   }
 
   // Steigt, wenn neue PDF-Arten dazukommen: bisher unbekannte PDFs werden dann erneut gelesen.
-  const VERSION = 4;
-  const api = { VERSION, parse, detect, parseMyWealth, parseHvbTrade, parseIngOverview, parseIngStatement, parseMoneyMoneyCsv, isMoneyMoneyCsv, itemsToLines, itemsToLineObjs, extractPaths, readDocument, _num: num };
+  const VERSION = 5;
+  const api = { VERSION, parse, detect, parseMyWealth, parseHvbTrade, parseIngOverview, parseIngStatement, parseMoneyMoneyCsv, isMoneyMoneyCsv, parseMoneyMoneyPlist, isMoneyMoneyPlist, itemsToLines, itemsToLineObjs, extractPaths, readDocument, _num: num };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.EasyParser = api;
 })(typeof window !== 'undefined' ? window : globalThis);
