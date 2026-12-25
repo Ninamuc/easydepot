@@ -417,7 +417,7 @@
     }
     if (mode === 'perf') grid.push(`<line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--muted)" stroke-dasharray="3 4"/>`);
     const xl = points.length === 1 ? [points[0]] : [points[0], points[Math.floor(points.length / 2)], points[points.length - 1]].filter((p, i, a) => a.indexOf(p) === i);
-    const xlabels = xl.map((p) => `<text x="${x(p.date)}" y="${H - 8}" text-anchor="middle">${fmtDateShort(p.date)}</text>`).join('');
+    const xlabels = xl.map((p, i) => `<text x="${x(p.date)}" y="${H - 8}" text-anchor="${i && i === xl.length - 1 ? 'end' : 'middle'}">${fmtDateShort(p.date)}</text>`).join('');
     const color = mode === 'perf' ? ((points[points.length - 1].index - 1) >= 0 ? 'var(--up)' : 'var(--down)') : 'var(--accent)';
     const val = (p) => (mode === 'value' ? p.value : p.index - 1);
     const xs = points.map((p) => +x(p.date).toFixed(1)), ys = points.map((p) => +y(val(p)).toFixed(1));
@@ -436,18 +436,24 @@
   }
 
   // ---------- Bausteine ----------
-  function changeChip(label, ch, emptyText, total) {
+  function changeChip(label, ch, emptyText) {
     if (!ch) return `<div class="chip"><div class="k">${label}</div><div class="v muted">–</div><div class="e">${emptyText}</div></div>`;
-    return `<div class="chip"><div class="k">${label} (${fmtDate(ch.since)})</div><div class="v ${cls(ch.pct)}">${fmtPct(ch.pct)}</div>
-      <div class="e">Vermögen ${fmtSignedEur(ch.eur)}${flowText(ch.flow) ? `<br>davon ${total && ch.flow > 0 ? 'neu erfasst oder eingezahlt ' + fmtSignedEur(ch.flow) : flowText(ch.flow)}` : ''}</div></div>`;
+    const gain = ch.eur - ch.flow;
+    return `<div class="chip"><div class="k">${label}</div><div class="v ${cls(ch.pct)}">${fmtPct(ch.pct)}</div>
+      <div class="e">${gain >= 0 ? 'Gewinn' : 'Verlust'} ${fmtSignedEur(gain)}${flowText(ch.flow) ? `<br>dazu ${flowText(ch.flow)}` : ''}</div></div>`;
+  }
+  // Zeiträume mit Datum benennen: "seit Beginn" klingt nach "seit Kauf", gemeint ist der erste eingelesene Stand
+  function periodChips(x, end) {
+    const a = x.change30, b = x.changeStart;
+    if (!b) return changeChip('Entwicklung', null, 'ab dem zweiten Stand');
+    const recent = a && a.since !== b.since && (new Date(end) - new Date(a.since)) / 864e5 <= 45;
+    return (recent ? changeChip(`Letzte 30 Tage (seit ${fmtDate(a.since)})`, a) : '') + changeChip(`Seit ${fmtDate(b.since)} (erste Daten)`, b);
   }
   // Ein-/Auszahlungen nur nennen, wenn sie ins Gewicht fallen (kleine Reste sind Rundung, Zinsen, Ausschüttungen)
   function flowText(flow) {
     if (!flow || Math.abs(flow) < 2000) return '';
     return flow > 0 ? `eingezahlt ${fmtSignedEur(flow)}` : `ausgezahlt ${fmtSignedEur(flow)}`;
   }
-  // Liegt der Vergleichsstand viel weiter zurück als 30 Tage, ehrlich benennen
-  const label30 = (ch, end) => (ch && (new Date(end) - new Date(ch.since)) / 864e5 > 45 ? 'Seit letztem Stand' : 'Letzte 30 Tage');
   const pill = (x) => `<span class="pill ${cls(x)}">${fmtPct(x)}</span>`;
   const daysAgo = (iso) => Math.round((Date.now() - new Date(iso + 'T12:00').getTime()) / 864e5);
 
@@ -582,8 +588,7 @@
         <div class="label">Gesamtvermögen aller Depots · ${n} von ${slotList(m).length} erfasst · Stand ${fmtDate(m.latestDate)}</div>
         <div class="big">${fmtEur(m.value)}</div>
         <div class="chips">
-          ${changeChip(label30(m.change30, m.latestDate), m.change30, 'braucht ältere Stände', true)}
-          ${changeChip('Seit Beginn', m.changeStart, 'ab dem zweiten Stand', true)}
+          ${periodChips(m, m.latestDate)}
         </div>
         ${oldest < m.latestDate ? `<div class="note">Nicht alle Depots sind vom selben Tag. Ältester Stand: ${fmtDate(oldest)}.</div>` : ''}
         ${dueNote(m)}
@@ -603,6 +608,7 @@
         ${n > 1 ? `<div class="seg" style="margin-top:10px">${[['all', 'Alle'], ...m.depots.map((d) => [d.id, d.label])].map(([id, l]) => `<button class="${state.chartDepot === id ? 'on' : ''}" data-act="chartdepot" data-v="${esc(id)}">${esc(l)}</button>`).join('')}</div>` : ''}
         ${chartBlock(series, state.chartMode)}
         ${chartNote(series, m.approx)}
+        ${series === m.total ? estimateNote(m) : ''}
       </section>
 
       <section class="section">
@@ -650,8 +656,8 @@
         <div class="label">${esc(d.custodian || d.label)} · Depot ${esc(d.depotNr || '')} · Stand ${fmtDate(d.latest.date)}</div>
         <div class="big">${fmtEur(d.value)}</div>
         <div class="chips">
-          ${changeChip(label30(d.change30, d.latest.date), d.change30, 'braucht ältere Stände')}
-          ${changeChip('Seit Beginn', d.changeStart, 'ab dem zweiten Stand')}
+          ${d.sinceBuy ? `<div class="chip"><div class="k">Seit Kauf (heutige Positionen)</div><div class="v ${cls(d.sinceBuy.pct)}">${fmtPct(d.sinceBuy.pct)}</div><div class="e">${d.sinceBuy.eur >= 0 ? 'Gewinn' : 'Verlust'} ${fmtSignedEur(d.sinceBuy.eur)}</div></div>` : ''}
+          ${periodChips(d, d.latest.date)}
           <div class="chip"><div class="k">Wertpapiere</div><div class="v">${fmtEur(d.latest.securitiesTotal)}</div><div class="e">${d.latest.positions.length} Positionen</div></div>
           ${d.latest.cash?.length ? `<div class="chip"><div class="k">Konto</div><div class="v">${fmtEur(d.latest.cashTotal)}</div><div class="e">${fmtNum((d.latest.cashTotal / d.value) * 100, 1)} % vom Depot</div></div>` : ""}
         </div>
@@ -769,6 +775,10 @@
     return `<div class="seg" role="tablist">
       <button class="${state.chartMode === 'value' ? 'on' : ''}" data-act="mode" data-v="value">Vermögen €</button>
       <button class="${state.chartMode === 'perf' ? 'on' : ''}" data-act="mode" data-v="perf">Wertentwicklung %</button></div>`;
+  }
+  function estimateNote(m) {
+    const t = m.estimates.map((e) => (e.before ? `${e.label}: vor dem ${fmtDate(e.before)} keine Daten, im Vermögen mit dem ersten Wert gezeichnet` : `${e.label}: zwischen ${fmtDate(e.from)} und ${fmtDate(e.to)} gleichmäßig verteilt (geschätzt)`));
+    return t.length ? `<div class="chart-note">${t.map(esc).join('.<br>')}.</div>` : '';
   }
   function chartNote(series, approx) {
     if (series.length < 2) return '<div class="chart-note">Ab dem zweiten Stand entsteht hier eine Kurve. Er kommt mit den nächsten Daten.</div>';

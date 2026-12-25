@@ -58,7 +58,7 @@
       if (i > 0) {
         const a = list[i - 1], b = list[i];
         let r = 1;
-        if (a.snap && b.snap) r = 1 + periodReturn(a.snap, b.snap);
+        if (a.snap && b.snap && a.snap.positions.length && b.snap.positions.length) r = 1 + periodReturn(a.snap, b.snap);
         else if (a.value > 0) r = (b.value - stepFlow(a, b)) / a.value;
         idx *= r;
         b.flow = b.value - a.value * r;
@@ -179,6 +179,10 @@
       d.names = new Map();
       for (const s of sorted) for (const p of s.positions) if (p.isin && /[a-zäöü]/.test(p.name || '')) d.names.set(p.isin, p.name);
       d.plan = planCompare(d);
+      // Gewinn seit Kauf, wenn die Bank zu (fast) allen Positionen den Kaufkurs liefert (ING)
+      const withCost = latest.positions.filter((p) => p.cost);
+      const covered = withCost.reduce((s, p) => s + p.value, 0), cost = withCost.reduce((s, p) => s + p.cost, 0);
+      d.sinceBuy = cost && covered >= 0.99 * latest.securitiesTotal ? { pct: covered / cost - 1, eur: covered - cost } : null;
       d.changes = changesSinceLast(d);
       depots.push(d);
     }
@@ -186,33 +190,52 @@
     const looseTrades = trades.filter((t) => !depots.some((d) => tradeBelongs(t, d))).sort((a, b) => -byDate(a, b));
     depots.sort((a, b) => b.value - a.value);
 
-    // Gesamt: alle Stichtage, jedes Depot mit seinem letzten bekannten Stand
+    // Gesamt: alle Stichtage. Fehlt ein Depot an einem Tag, wird zwischen seinen beiden Nachbarständen gleichmäßig verteilt,
+    // sonst landet z. B. die Entwicklung von drei Monaten auf einem einzigen Tag.
+    // Vor dem ersten Stand ist ein Depot unbekannt: im Vermögen zählt es mit seinem ersten Wert (kein scheinbarer Sprung),
+    // in die Rendite geht es dort nicht ein.
+    const estimates = [];
+    for (const dp of depots) {
+      let cum = 0;
+      dp.series.forEach((p, i) => {
+        cum += p.flow || 0; p.cum = cum;
+        const q = dp.series[i - 1];
+        if (q && new Date(p.date) - new Date(q.date) > 10 * 864e5) estimates.push({ label: dp.label, from: q.date, to: p.date });
+      });
+    }
+    const pointAt = (series, iso) => {
+      let i = -1;
+      while (i + 1 < series.length && series[i + 1].date <= iso) i++;
+      if (i < 0) return { value: series[0].value, index: null, cum: 0, approx: true };
+      const a = series[i], b = series[i + 1];
+      if (!b || a.date === iso) return a;
+      const t = (new Date(iso) - new Date(a.date)) / (new Date(b.date) - new Date(a.date));
+      const mix = (k) => a[k] + (b[k] - a[k]) * t;
+      return { value: mix('value'), index: mix('index'), cum: mix('cum'), approx: true };
+    };
     const dates = [...new Set(depots.flatMap((d) => d.series.map((p) => p.date)))].sort();
     const total = [];
     let idx = 1;
     let prevAt = null;
     for (const d of dates) {
-      const at = depots.map((dp) => {
-        const pts = dp.series.filter((p) => p.date <= d);
-        return pts.length ? pts[pts.length - 1] : null;
-      });
-      const value = at.reduce((s, p) => s + (p ? p.value : 0), 0);
+      const at = depots.map((dp) => pointAt(dp.series, d));
+      const value = at.reduce((s, p) => s + p.value, 0);
       let flow = 0;
       if (prevAt) {
         let base = 0, gain = 0;
         at.forEach((p, i) => {
           const q = prevAt[i];
-          if (p && q) {
-            base += q.value; gain += q.value * (p.index / q.index - 1);
-            if (p !== q) flow += flowBetween(depots[i].series, q.date, p.date);
-          } else if (p && !q) flow += p.value;   // neu erfasstes Depot ist kein Gewinn
+          if (q.index == null) return;   // noch nicht erfasst
+          base += q.value; gain += q.value * (p.index / q.index - 1);
+          flow += p.cum - q.cum;
         });
         if (base) idx *= 1 + gain / base;
       }
-      total.push({ date: d, value, index: idx, flow, complete: at.every(Boolean), approx: at.some((p) => p && p.approx) });
+      total.push({ date: d, value, index: idx, flow, complete: at.every((p) => p.index != null), approx: at.some((p) => p.approx) });
       prevAt = at;
     }
     const latestDate = dates[dates.length - 1] || null;
+    for (const dp of depots) if (dp.series[0].date > dates[0]) estimates.push({ label: dp.label, before: dp.series[0].date });
     return {
       depots,
       total,
@@ -220,6 +243,7 @@
       latestDate,
       approx: depots.some((d) => d.approx),
       looseTrades,
+      estimates,
       change30: latestDate ? changeSince(total, daysBefore(latestDate, 30)) : null,
       changeStart: total.length > 1 ? changeSince(total, total[0].date) : null,
     };

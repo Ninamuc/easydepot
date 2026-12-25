@@ -97,8 +97,8 @@ button:disabled { opacity: .5; cursor: default; }
 h2 { font-size: 19px; margin: 0 0 12px; letter-spacing: -.01em; }
 .section { margin-top: 16px; }
 .row-between { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-.seg { display: inline-flex; background: var(--bg); border-radius: 12px; padding: 3px; gap: 2px; }
-.seg button { background: transparent; color: var(--muted); padding: 7px 12px; min-height: 36px; font-size: 15px; border-radius: 9px; }
+.seg { max-width: 100%; overflow-x: auto; display: inline-flex; background: var(--bg); border-radius: 12px; padding: 3px; gap: 2px; }
+.seg button { flex: none; background: transparent; color: var(--muted); padding: 7px 12px; min-height: 36px; font-size: 15px; border-radius: 9px; }
 .seg button.on { background: var(--card); color: var(--ink); box-shadow: var(--shadow); }
 .chart { width: 100%; height: auto; display: block; margin-top: 8px; }
 .chart text { fill: var(--muted); font-size: 12px; }
