@@ -398,6 +398,7 @@
     });
   }
 
+  const isGap = (a, b) => new Date(b.date) - new Date(a.date) > 10 * 864e5;
   function chartSvg(points, mode) {
     const W = Math.round(Math.max(300, Math.min(1000, ($app.clientWidth || 960) - 40))), H = 260, L = 64, R = 16, T = 16, B = 30;
     if (!points.length) return '';
@@ -405,14 +406,19 @@
     let lo = Math.min(...vals), hi = Math.max(...vals);
     if (mode === 'perf') { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
     if (hi - lo < 1e-9) { const pad = mode === 'value' ? Math.max(hi * 0.02, 1) : 0.01; lo -= pad; hi += pad; }
-    const pad = (hi - lo) * 0.12; lo -= pad; hi += pad;
+    // Achse mit runden Werten (0 %, −1 %, −2 % …) statt krummer Randwerte
+    const raw = (hi - lo) / 4, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const step = [1, 2, 5, 10].map((k) => k * mag).find((k) => k >= raw * 0.999);
+    const n0 = Math.floor(lo / step + 1e-6), n1 = Math.ceil(hi / step - 1e-6);
+    lo = n0 * step; hi = n1 * step;
     const t0 = new Date(points[0].date).getTime(), t1 = new Date(points[points.length - 1].date).getTime();
     const x = (d) => (points.length === 1 ? (L + W - R) / 2 : L + ((new Date(d).getTime() - t0) / (t1 - t0)) * (W - L - R));
     const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
-    const ticks = 4, grid = [];
-    for (let i = 0; i <= ticks; i++) {
-      const v = lo + ((hi - lo) * i) / ticks;
-      const lbl = mode === 'value' ? (Math.abs(v) >= 1e6 ? (v / 1e6).toLocaleString('de-DE', { maximumFractionDigits: 2 }) + ' Mio.' : Math.round(v / 1000).toLocaleString('de-DE') + ' T') : fmtPct(v, 1);
+    const grid = [];
+    const dMio = step < 1e4 ? 3 : 2, dPct = step >= 0.00999 ? 0 : step >= 0.000999 ? 1 : 2;
+    for (let k = n0; k <= n1; k++) {
+      const v = k * step;
+      const lbl = mode === 'value' ? (Math.abs(v) >= 1e6 ? (v / 1e6).toLocaleString('de-DE', { maximumFractionDigits: dMio }) + ' Mio.' : Math.round(v / 1000).toLocaleString('de-DE') + ' T') : fmtPct(v, dPct);
       grid.push(`<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${lbl}</text>`);
     }
     if (mode === 'perf') grid.push(`<line x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}" stroke="var(--muted)" stroke-dasharray="3 4"/>`);
@@ -422,6 +428,10 @@
     const val = (p) => (mode === 'value' ? p.value : p.index - 1);
     const xs = points.map((p) => +x(p.date).toFixed(1)), ys = points.map((p) => +y(val(p)).toFixed(1));
     const path = xs.map((px, i) => `${i ? 'L' : 'M'}${px},${ys[i]}`).join(' ');
+    // Lücken über 10 Tage gestrichelt: dazwischen ist der Verlauf nicht bekannt
+    const gap = (i) => i > 0 && isGap(points[i - 1], points[i]);
+    const solid = xs.map((px, i) => `${i && !gap(i) ? 'L' : 'M'}${px},${ys[i]}`).join(' ');
+    const dashed = xs.map((px, i) => (gap(i) ? `M${xs[i - 1]},${ys[i - 1]} L${px},${ys[i]}` : '')).join(' ').trim();
     const base = mode === 'perf' ? y(0) : H - B;
     const area = points.length > 1 ? `${path} L${xs[xs.length - 1]},${base} L${xs[0]},${base} Z` : '';
     // Punkte nur für exakte Stände aus PDFs; Diagrammwerte sind nur Linie
@@ -429,7 +439,7 @@
     const geo = JSON.stringify({ W, xs, ys });
     return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Verlauf" data-geo='${geo}'>
       ${grid.join('')}${xlabels}
-      ${points.length > 1 ? `<path d="${area}" fill="${color}" opacity=".08"/><path d="${path}" fill="none" stroke="${color}" stroke-width="2.25" stroke-linejoin="round"/>` : ''}
+      ${points.length > 1 ? `<path d="${area}" fill="${color}" opacity=".08"/><path d="${solid}" fill="none" stroke="${color}" stroke-width="2.25" stroke-linejoin="round"/>${dashed ? `<path d="${dashed}" fill="none" stroke="${color}" stroke-width="2.25" stroke-dasharray="5 5"/>` : ''}` : ''}
       ${dots}
       <line class="cursor" y1="${T}" y2="${H - B}" stroke="var(--muted)" stroke-dasharray="3 3" style="display:none"/>
       <circle class="cursor-dot" r="5" fill="${color}" style="display:none"/></svg>`;
@@ -791,7 +801,11 @@
       ? 'Vermögen in Euro, inklusive Ein- und Auszahlungen.'
       : 'Nur die Wertentwicklung: Käufe und Umschichtungen zählen hier nicht als Gewinn.';
     const src = approx ? ' Tageswerte aus dem myWealth-Diagramm zurückgerechnet (ca.), Punkte = exakte Stände aus PDFs.' : '';
-    return `<div class="chart-note">${what}${src}<br><span class="small">Zum Ablesen mit dem Finger über die Linie fahren.</span></div>`;
+    const gaps = series.some((p, i) => i && isGap(series[i - 1], p));
+    const few = series.length < 4
+      ? ` Bisher gibt es nur ${series.length} Stände (${series.map((p) => fmtDate(p.date)).join(', ')}). Die gestrichelte Linie verbindet sie nur, das Auf und Ab dazwischen fehlt.`
+      : gaps ? ' Gestrichelt: dazwischen gibt es keine Daten.' : '';
+    return `<div class="chart-note">${what}${src}${gaps ? few : ''}<br><span class="small">Zum Ablesen mit dem Finger über die Linie fahren.</span></div>`;
   }
   // Die drei Depots des Schwagers – feste Reihenfolge, auch wenn noch kein PDF da ist
   const SLOTS = [
