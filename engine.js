@@ -281,7 +281,10 @@
   function assetClass(p) {
     const c = (p.category || '').toLowerCase();
     const n = (p.name || '').toLowerCase();
-    if (/gold/.test(n)) return 'Gold';
+    // EUWAX Gold heißt im MoneyMoney-Export nur "Boerse Stuttgart Commodities"
+    if (/gold(?!man)/.test(n) || /^DE000EWG/.test(p.isin || '')) return 'Gold';
+    // Rentenfonds tragen dort keine Kategorie, nur Kürzel im Namen ("Corp.Bd", "L.G.B.")
+    if (!c && /\bbd\b|l\.g\.b\./.test(n)) return 'Anleihen & Geldmarkt';
     if (/aktien|branchen|themen|equity|etf/.test(c)) return 'Aktien';
     if (/geldmarkt|renten|anleihe|bond/.test(c) || /bundesrepublik|anleihe|bond/.test(n)) return 'Anleihen & Geldmarkt';
     if (/misch|multidirektional/.test(c)) return 'Mischfonds';
